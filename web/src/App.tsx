@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import type { Focus, FullSession, ProjectInfo, SessionSummary } from './types';
+import type { Focus, FullSession, NormEvent, ProjectInfo, SessionSummary } from './types';
 import { Sidebar } from './components/Sidebar';
 import { MODELS, mergeModelOptions, type ModelChoice } from './constants';
 import { SessionHeader, FilesPanel } from './components/SessionHeader';
@@ -116,10 +116,55 @@ export function App() {
   // missing tool_result (tailPending) and the kill itself triggers a snapshot
   // (pulse). Suppress both until a real process signal re-lights things.
   const [stopSuppress, setStopSuppress] = useState(false);
+  // Events older than the server-capped tail, loaded on demand ("load earlier" /
+  // jumps into old history). Kept separate from `session` because live snapshots
+  // replace the whole session object each tick — merging happens in viewSession.
+  const [older, setOlder] = useState<NormEvent[]>([]);
+  const viewSession = useMemo(() => {
+    if (!session || older.length === 0) return session;
+    const firstSeq = session.events[0]?.seq ?? Number.POSITIVE_INFINITY;
+    const prefix = older.filter((e) => e.seq < firstSeq);
+    return prefix.length ? { ...session, events: [...prefix, ...session.events] } : session;
+  }, [session, older]);
+  const viewSessionRef = useRef<FullSession | null>(null);
+  useEffect(() => {
+    viewSessionRef.current = viewSession;
+  }, [viewSession]);
+
+  const mergeOlder = (existing: NormEvent[], incoming: NormEvent[]): NormEvent[] => {
+    const known = new Set(existing.map((e) => e.seq));
+    return [...existing, ...incoming.filter((e) => !known.has(e.seq))].sort((a, b) => a.seq - b.seq);
+  };
+
+  const onLoadEarlier = useCallback(async () => {
+    const id = selectedIdRef.current;
+    const first = viewSessionRef.current?.events[0]?.seq;
+    if (!id || first == null || first === 0) return;
+    const r = await api.olderEvents(id, first);
+    if (r.events.length) setOlder((o) => mergeOlder(o, r.events));
+  }, []);
+
   // Changeset → decision map navigation: jump to the event where a change happened.
+  // The target may be older than what's loaded — page backwards until it is.
   const [jumpTo, setJumpTo] = useState<{ seq: number; n: number } | null>(null);
-  const onJump = useCallback((seq: number) => {
+  const onJump = useCallback(async (seq: number) => {
     setTab('timeline');
+    const id = selectedIdRef.current;
+    let first = viewSessionRef.current?.events[0]?.seq;
+    if (id && first != null && seq < first) {
+      const collected: NormEvent[] = [];
+      for (let guard = 0; first != null && seq < first && guard < 12; guard++) {
+        try {
+          const r = await api.olderEvents(id, first);
+          if (!r.events.length) break;
+          collected.unshift(...r.events);
+          first = r.events[0]?.seq;
+        } catch {
+          break;
+        }
+      }
+      if (collected.length) setOlder((o) => mergeOlder(o, collected));
+    }
     setJumpTo((j) => ({ seq, n: (j?.n ?? 0) + 1 }));
   }, []);
   // Changeset → composer: review findings / teach-me prompts land as the next turn.
@@ -260,6 +305,7 @@ export function App() {
       });
       setMobilePane('detail');
       setSession(null);
+      setOlder([]); // loaded history is per session
       openReqRef.current = id;
       try {
         const s = await api.session(id);
@@ -297,6 +343,33 @@ export function App() {
   const onFollowUp = useCallback(() => {
     if (selectedId && !live) goLive(selectedId);
   }, [selectedId, live, goLive]);
+
+  // Archive = move the transcript out of the scanned store (reversible by hand).
+  const onArchive = useCallback(
+    async (id: string) => {
+      try {
+        await api.archive(id);
+      } catch (e) {
+        alert(`Could not archive session: ${e instanceof Error ? e.message : e}`);
+        return;
+      }
+      if (id === selectedId) {
+        stopLive();
+        setLive(false);
+        setSelectedId(null);
+        setSession(null);
+        setMobilePane('list');
+      }
+      setIdleReady((cur) => {
+        if (!cur.has(id)) return cur;
+        const n = new Set(cur);
+        n.delete(id);
+        return n;
+      });
+      await refreshList();
+    },
+    [selectedId, stopLive, refreshList],
+  );
 
   const onDelete = useCallback(
     async (id: string) => {
@@ -343,6 +416,7 @@ export function App() {
         onSelect={openSession}
         onNew={() => setShowNew(true)}
         onDelete={onDelete}
+        onArchive={onArchive}
         onToggleCollapse={toggleSidebar}
         loading={loading}
       />
@@ -385,11 +459,12 @@ export function App() {
             <div className="content-area">
               {tab === 'timeline' && (
                 <Timeline
-                  session={session}
+                  session={viewSession ?? session}
                   focus={focus}
                   onClearFocus={() => setFocus(null)}
                   jumpTo={jumpTo}
                   onBranch={onBranch}
+                  onLoadEarlier={onLoadEarlier}
                 />
               )}
               {tab === 'files' && <FilesPanel session={session} canReveal={canReveal} />}

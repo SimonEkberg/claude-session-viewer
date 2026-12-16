@@ -33,13 +33,14 @@ const BASE: Record<string, ModelRate> = {
 
 /**
  * Cache-read cost is no longer one flat 10% of input everywhere: Fable/Mythos 5.1
- * read at 2.5% and Opus/Sonnet 5.5 at 5%. Unknown models keep the standard 10%.
+ * read at 2.5% ($0.25 on $10 input) and Opus 5.5 at 5% ($0.20 on $4). Sonnet 5.5
+ * reads at $0.20 on $2 input = the standard 10%, so it takes no override here.
+ * Unknown models keep the standard 10%.
  */
 const CACHE_READ_BY_MODEL: Record<string, number> = {
   'claude-fable-5-1': 0.025,
   'claude-mythos-5-1': 0.025,
   'claude-opus-5-5': 0.05,
-  'claude-sonnet-5-5': 0.05,
 };
 
 export function cacheReadMultFor(model: string | undefined | null): number {

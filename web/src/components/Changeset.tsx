@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
-import type { FullSession, SessionReview, Verdict } from '../types';
-import { sessionChangeset, lineDiff, type ChangesetEntry } from '../diff';
+import type { ChangesetEntry, FullSession, SessionReview, Verdict } from '../types';
+import { lineDiff } from '../diff';
 import { fileName, clock } from '../util';
 
 const LINE_CAP = 600;
@@ -23,27 +23,25 @@ export function Changeset({
   onJump: (seq: number) => void;
   onInject: (text: string) => void;
 }) {
-  // Live snapshots carry only the event TAIL for huge sessions; a changeset needs
-  // every Write/Edit since the beginning, so fetch the full session once if capped.
-  const capped = session.eventsTotal != null && session.eventsTotal > session.events.length;
-  const [full, setFull] = useState<FullSession | null>(null);
+  // The changeset is computed SERVER-side over the complete event history — the
+  // client downloads a few hundred KB of diffs instead of every event of a huge
+  // session. Refetched when new tool calls land (that's when new ops can appear).
+  const [entries, setEntries] = useState<ChangesetEntry[] | null>(null);
   useEffect(() => {
-    setFull(null);
-    if (!capped) return;
     let gone = false;
-    api.session(session.id).then((s) => {
-      if (!gone) setFull(s);
-    }).catch(() => {});
+    api
+      .changeset(session.id)
+      .then((r) => {
+        if (!gone) setEntries(r.entries);
+      })
+      .catch(() => {
+        if (!gone) setEntries([]);
+      });
     return () => {
       gone = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.id, capped]);
-  const src = full ?? session;
-
-  // Recompute only when events actually land, not on every live snapshot object.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const changes = useMemo(() => sessionChangeset(src.events), [src.events.length, src.id]);
+  }, [session.id, session.counts.toolCalls]);
+  const changes = entries ?? [];
 
   const [review, setReview] = useState<SessionReview>({ files: {}, updatedAt: null });
   useEffect(() => {
@@ -85,6 +83,9 @@ export function Changeset({
     );
   };
 
+  if (entries === null) {
+    return <div className="muted pad">Computing the changeset…</div>;
+  }
   if (!changes.length) {
     return <div className="muted pad">No Write/Edit changes in this session — nothing to review.</div>;
   }
@@ -94,7 +95,6 @@ export function Changeset({
       <div className="cs-toolbar">
         <span className="cs-summary">
           {changes.length} file{changes.length === 1 ? '' : 's'} changed
-          {capped && !full && <span className="muted"> · loading full history…</span>}
         </span>
         <span className="cs-counts">
           <b className="v-ok">{counts.approved} ✓</b> <b className="v-bad">{counts['needs-work']} ✗</b>{' '}

@@ -12,6 +12,7 @@ export function Sidebar({
   onSelect,
   onNew,
   onDelete,
+  onArchive,
   onToggleCollapse,
   loading,
 }: {
@@ -23,12 +24,13 @@ export function Sidebar({
   onSelect: (id: string) => void;
   onNew: () => void;
   onDelete: (id: string) => void;
+  onArchive?: (id: string) => void;
   onToggleCollapse?: () => void;
   loading: boolean;
 }) {
   const [q, setQ] = useState('');
   const [project, setProject] = useState<string>('');
-  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<{ id: string; kind: 'delete' | 'archive' } | null>(null);
   const [showRunning, setShowRunning] = useState(false);
   const runningRef = useRef<HTMLDivElement>(null);
 
@@ -141,7 +143,7 @@ export function Sidebar({
         {filtered.map((s) => {
           const running = activeIds.has(s.id);
           const ready = !running && idleReady.has(s.id);
-          const pending = confirmId === s.id;
+          const pending = confirm?.id === s.id ? confirm.kind : null;
           return (
             <div
               key={s.id}
@@ -197,32 +199,46 @@ export function Sidebar({
 
               {pending ? (
                 <div className="si-confirm" onClick={(e) => e.stopPropagation()}>
-                  <span>Delete?</span>
+                  <span>{pending === 'delete' ? 'Delete?' : 'Archive?'}</span>
                   <button
                     className="si-del-yes"
                     onClick={() => {
-                      setConfirmId(null);
-                      onDelete(s.id);
+                      setConfirm(null);
+                      if (pending === 'delete') onDelete(s.id);
+                      else onArchive?.(s.id);
                     }}
                   >
-                    Delete
+                    {pending === 'delete' ? 'Delete' : 'Archive'}
                   </button>
-                  <button className="si-del-no" onClick={() => setConfirmId(null)}>
+                  <button className="si-del-no" onClick={() => setConfirm(null)}>
                     Cancel
                   </button>
                 </div>
               ) : (
-                <button
-                  className="si-delete"
-                  title={running ? 'Stop the running session before deleting' : 'Delete session'}
-                  disabled={running}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setConfirmId(s.id);
-                  }}
-                >
-                  🗑
-                </button>
+                <div className="si-actions" onClick={(e) => e.stopPropagation()}>
+                  {onArchive && (
+                    <button
+                      className="si-delete"
+                      title={
+                        running
+                          ? 'Stop the running session before archiving'
+                          : 'Archive: move the transcript to the project archive/ folder (reversible, nothing deleted)'
+                      }
+                      disabled={running}
+                      onClick={() => setConfirm({ id: s.id, kind: 'archive' })}
+                    >
+                      🗄
+                    </button>
+                  )}
+                  <button
+                    className="si-delete"
+                    title={running ? 'Stop the running session before deleting' : 'Delete session'}
+                    disabled={running}
+                    onClick={() => setConfirm({ id: s.id, kind: 'delete' })}
+                  >
+                    🗑
+                  </button>
+                </div>
               )}
             </div>
           );

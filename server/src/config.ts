@@ -56,6 +56,29 @@ export const SSE_EVENT_CAP = (() => {
   return Number.isFinite(n) && n >= 0 ? n : 2000;
 })();
 
+/**
+ * How many trailing events a plain GET /api/sessions/:id returns by default. The
+ * biggest local transcript is >100 MB — serializing ALL of its events on open froze
+ * both the server (stringify+gzip) and the browser (parse+render). Older pages are
+ * one ?before=<seq> request away; 0 = uncapped.
+ */
+export const HTTP_EVENT_CAP = (() => {
+  const n = Number(process.env.HTTP_EVENT_CAP);
+  return Number.isFinite(n) && n >= 0 ? n : 5000;
+})();
+
+/**
+ * How many parsed FULL sessions (parser + events) may stay in heap at once, beyond
+ * the ones pinned by open live streams. Parsed events cost several times the file
+ * size in JS objects, and the transcript store runs to hundreds of MB — keeping
+ * every listed session fully parsed is what ate the machine's RAM. Summaries are
+ * kept (and persisted) for everything; full events only for what's being looked at.
+ */
+export const FULL_CACHE_MAX = (() => {
+  const n = Number(process.env.FULL_CACHE_MAX);
+  return Number.isFinite(n) && n >= 1 ? n : 3;
+})();
+
 export const BG_WAIT_CEILING_MS = (() => {
   const n = Number(process.env.BG_WAIT_CEILING_MS);
   return Number.isFinite(n) && n >= 0 ? n : 3_600_000;

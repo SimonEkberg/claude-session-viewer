@@ -410,3 +410,123 @@ describe('fork & rewind', () => {
     assert.equal(lineageFor(r.id).forkedFrom, null);
   });
 });
+
+// ─────────────────────────────── summary store ───────────────────────────────────
+
+describe('summary store', () => {
+  test('round-trips, is stat-keyed, and survives a new instance (persisted)', async () => {
+    const { SummaryStore } = await import('../src/summaries.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csv-sum-'));
+    const storePath = path.join(dir, 'summaries.json');
+    const fake = { id: 'x', title: 'Test' } as never; // summaries are opaque to the store
+
+    const a = new SummaryStore(storePath);
+    const stat = { mtimeMs: 111, size: 222 };
+    assert.equal(a.get('f.jsonl', stat), null);
+    a.put('f.jsonl', stat, fake);
+    assert.deepEqual(a.get('f.jsonl', stat), fake);
+    // a changed file must MISS — stale summaries are worse than no summaries
+    assert.equal(a.get('f.jsonl', { mtimeMs: 112, size: 222 }), null);
+    assert.equal(a.get('f.jsonl', { mtimeMs: 111, size: 223 }), null);
+
+    a.flush();
+    const b = new SummaryStore(storePath); // fresh instance = server restart
+    assert.deepEqual(b.get('f.jsonl', stat), fake);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('a corrupt store file falls back to empty instead of throwing', async () => {
+    const { SummaryStore } = await import('../src/summaries.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csv-sum2-'));
+    const storePath = path.join(dir, 'summaries.json');
+    fs.writeFileSync(storePath, '{ not json');
+    const s = new SummaryStore(storePath);
+    assert.equal(s.get('x', { mtimeMs: 1, size: 1 }), null);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ─────────────────────────────── server-side changeset ───────────────────────────
+
+describe('session changeset (server port)', () => {
+  const E = (e: Record<string, unknown>) =>
+    ({ uuid: null, parentUuid: null, ts: null, isSidechain: false, ...e }) as never;
+
+  test('cumulative write→edit diff, isNewFile, and the stated why', async () => {
+    const { sessionChangeset } = await import('../src/changeset.js');
+    const events = [
+      E({ seq: 0, kind: 'user_prompt', text: 'bygg a' }),
+      E({ seq: 1, kind: 'reasoning', text: 'skapar filen med två rader' }),
+      E({ seq: 2, kind: 'tool_call', tool: 'Write', input: { file_path: 'a.ts', content: 'one\ntwo' } }),
+      E({ seq: 3, kind: 'tool_call', tool: 'Edit', input: { file_path: 'a.ts', old_string: 'two', new_string: 'three' } }),
+    ];
+    const [entry] = sessionChangeset(events as never);
+    assert.equal(entry.path, 'a.ts');
+    assert.equal(entry.isNewFile, true);
+    assert.equal(entry.fragmentsOnly, false);
+    // cumulative: tom fil → one\nthree (edit applicerad på den skrivna texten)
+    assert.deepEqual(
+      entry.diff.map((d: { type: string; text: string }) => `${d.type}:${d.text}`),
+      ['add:one', 'add:three'],
+    );
+    assert.equal(entry.ops.length, 2);
+    assert.match(entry.ops[0].why?.text ?? '', /två rader/);
+  });
+
+  test('edit replacement containing $-patterns is spliced literally', async () => {
+    const { sessionChangeset } = await import('../src/changeset.js');
+    const events = [
+      E({ seq: 0, kind: 'tool_call', tool: 'Write', input: { file_path: 'b.ts', content: 'const x = A;' } }),
+      E({ seq: 1, kind: 'tool_call', tool: 'Edit', input: { file_path: 'b.ts', old_string: 'A', new_string: '"$&$$"' } }),
+    ];
+    const [entry] = sessionChangeset(events as never);
+    const final = entry.diff.filter((d: { type: string }) => d.type !== 'del').map((d: { text: string }) => d.text).join('\n');
+    assert.equal(final, 'const x = "$&$$";'); // String.replace hade korrumperat detta
+  });
+
+  test('edit-only files are fragmentsOnly, and why stops at the previous user prompt', async () => {
+    const { sessionChangeset } = await import('../src/changeset.js');
+    const events = [
+      E({ seq: 0, kind: 'reasoning', text: 'detta hör till FÖRRA turnen' }),
+      E({ seq: 1, kind: 'user_prompt', text: 'ny turn' }),
+      E({ seq: 2, kind: 'tool_call', tool: 'Edit', input: { file_path: 'c.ts', old_string: 'x', new_string: 'y' } }),
+    ];
+    const [entry] = sessionChangeset(events as never);
+    assert.equal(entry.fragmentsOnly, true);
+    assert.deepEqual(entry.diff, []);
+    assert.equal(entry.ops[0].before, 'x');
+    assert.equal(entry.ops[0].after, 'y');
+    assert.equal(entry.ops[0].why, undefined); // reasoning på andra sidan prompten räknas inte
+  });
+});
+
+// ─────────────────────────────── archive ─────────────────────────────────────────
+
+describe('archive', () => {
+  test('moves the transcript and its companion dir into archive/', async () => {
+    const { archiveFile } = await import('../src/index-store.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csv-arch-'));
+    const id = 'aa000000-0000-4000-8000-00000000arch';
+    const file = path.join(dir, `${id}.jsonl`);
+    fs.writeFileSync(file, '{"type":"user"}\n');
+    fs.mkdirSync(path.join(dir, id));
+    fs.writeFileSync(path.join(dir, id, 'note.txt'), 'companion');
+
+    const r = archiveFile(file, id);
+
+    assert.equal(fs.existsSync(file), false); // borta från skannad plats
+    assert.equal(fs.existsSync(r.archived), true);
+    assert.equal(path.basename(path.dirname(r.archived)), 'archive');
+    assert.equal(fs.readFileSync(path.join(dir, 'archive', id, 'note.txt'), 'utf8'), 'companion');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// ─────────────────────────────── pricing: sonnet 5.5 cache ───────────────────────
+
+describe('sonnet 5.5 cache read', () => {
+  test('reads at the standard 10% — $0.20 on $2 input', async () => {
+    const { cacheReadMultFor } = await import('../src/pricing.js');
+    assert.equal(cacheReadMultFor('claude-sonnet-5-5'), 0.1);
+  });
+});

@@ -1,7 +1,9 @@
 import type {
+  ChangesetEntry,
   FsListing,
   FullSession,
   LaunchResult,
+  NormEvent,
   PeersResponse,
   ProjectInfo,
   PromptImage,
@@ -47,7 +49,21 @@ export const api = {
   },
   sessions: (project?: string) =>
     j<{ sessions: SessionSummary[] }>(`/api/sessions${project ? `?project=${encodeURIComponent(project)}` : ''}`),
+  /** Newest events only (server caps the tail); eventsTotal says how many exist. */
   session: (id: string) => j<FullSession>(`/api/sessions/${id}`),
+  /** The page of events just below `before` (for "load earlier"). */
+  olderEvents: async (id: string, before: number): Promise<{ events: NormEvent[]; eventsTotal: number }> => {
+    const s = await j<FullSession>(`/api/sessions/${id}?before=${before}`);
+    return { events: s.events, eventsTotal: s.eventsTotal ?? s.events.length };
+  },
+  /** Per-file cumulative diffs + rationale, computed server-side. */
+  changeset: (id: string) => j<{ entries: ChangesetEntry[]; eventsTotal: number }>(`/api/sessions/${id}/changeset`),
+  /** Move the transcript to <project>/archive/ (reversible by hand; scanner skips it). */
+  archive: async (id: string): Promise<{ ok: true; archived: string }> => {
+    const r = await fetch(`/api/sessions/${id}/archive`, { method: 'POST' });
+    if (!r.ok) throw new Error(await errText(r));
+    return r.json();
+  },
   reviewUrl: (id: string) => `/api/sessions/${id}/review.md`,
   reviewMarkdown: async (id: string) => {
     const r = await fetch(`/api/sessions/${id}/review.md`);

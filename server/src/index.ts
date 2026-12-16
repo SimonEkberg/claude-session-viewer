@@ -6,8 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PORT, HOST, CORS_ORIGINS, SESSIONS_ROOT, AUTH_MODE, ALLOWED_LOGINS, SSE_EVENT_CAP, DATA_DIR } from './config.js';
-import { deleteSession, findFile, getSession, listProjects, listSessions, loadFile } from './index-store.js';
+import { PORT, HOST, CORS_ORIGINS, SESSIONS_ROOT, AUTH_MODE, ALLOWED_LOGINS, SSE_EVENT_CAP, HTTP_EVENT_CAP, DATA_DIR } from './config.js';
+import { archiveSession, deleteSession, findFile, getSession, listProjects, listSessions, loadFile, pinFile, unpinFile } from './index-store.js';
+import { sessionChangeset } from './changeset.js';
 import { buildReview, reviewToMarkdown } from './review.js';
 import { launchSession, resumeSession, expectedFilePath, stopSession, validateModelMode } from './launch.js';
 import { clearQueued, getQueued, queuedCount, setQueued, startQueueRunner } from './queue.js';
@@ -25,8 +26,11 @@ const app = express();
 // gzip everything EXCEPT the SSE streams (compression buffers them, which would
 // stall live updates). The big win is session JSON: a 60 MB transcript's ~8 MB
 // payload shrinks ~10× on the wire, which is most of what a phone downloads.
+// Level 1 instead of the default 6: on multi-MB JSON that is ~3-4× less CPU for
+// ~10% larger payloads — the right trade for a single-user LAN/tailnet server.
 app.use(
   compression({
+    level: 1,
     filter: (req, res) => !req.path.endsWith('/stream') && compression.filter(req, res),
   }),
 );
@@ -78,10 +82,54 @@ app.get('/api/sessions', (req, res) => {
   res.json({ sessions: listSessions(project).map((s) => ({ ...s, ...lineageFor(s.id, links) })) });
 });
 
+// Full session, with the event list PAGINATED: by default only the newest
+// HTTP_EVENT_CAP events ship (plus eventsTotal). The biggest local transcript is
+// >100 MB — serializing all of it froze server and browser alike. Older pages:
+// ?before=<seq>&limit=N returns the N events closest below that seq. ?all=1 keeps
+// the old uncapped behavior for tooling.
 app.get('/api/sessions/:id', (req, res) => {
   const session = getSession(req.params.id);
   if (!session) return res.status(404).json({ error: 'session not found' });
-  res.json({ ...session, ...lineageFor(session.id) });
+  const total = session.events.length;
+  let events = session.events;
+  if (req.query.all !== '1' && HTTP_EVENT_CAP > 0) {
+    const before = Number(req.query.before);
+    const limit = Math.min(Math.max(1, Number(req.query.limit) || HTTP_EVENT_CAP), 20_000);
+    if (Number.isFinite(before)) {
+      events = session.events.filter((e) => e.seq < before).slice(-limit);
+    } else if (total > HTTP_EVENT_CAP) {
+      events = session.events.slice(-HTTP_EVENT_CAP);
+    }
+  }
+  res.json({ ...session, events, eventsTotal: total, ...lineageFor(session.id) });
+});
+
+// The session's changes as one reviewable changeset, computed SERVER-side: the
+// Changeset tab needs every Write/Edit since the beginning, which used to mean
+// downloading the entire event list. The diffs themselves are a few hundred KB.
+app.get('/api/sessions/:id/changeset', (req, res) => {
+  const id = req.params.id;
+  if (!/^[0-9a-fA-F-]{8,64}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
+  const session = getSession(id);
+  if (!session) return res.status(404).json({ error: 'session not found' });
+  res.json({ entries: sessionChangeset(session.events), eventsTotal: session.events.length });
+});
+
+// Archive: move the transcript into <project>/archive/, which the scanner skips.
+// Nothing is deleted — reversible by moving the file back. This is how a finished
+// 100+ MB session stops costing list time, heap and sidebar noise forever.
+app.post('/api/sessions/:id/archive', (req, res) => {
+  const id = req.params.id;
+  if (!/^[0-9a-fA-F-]{8,64}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
+  if (isActive(id)) return res.status(409).json({ error: 'session is running — stop it before archiving' });
+  try {
+    res.json({ ok: true, ...archiveSession(id) });
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    res.status(code === 404 ? 404 : code === 400 ? 400 : 500).json({
+      error: String(err instanceof Error ? err.message : err),
+    });
+  }
 });
 
 // Delete a session's transcript. Guards: strict id format (no path chars), and
@@ -126,6 +174,11 @@ app.get('/api/sessions/:id/stream', (req, res) => {
   // rather than 404ing, which the EventSource would treat as a permanent failure.
   const file = findFile(id) || expectedFilePath(id);
   if (!file) return res.status(404).json({ error: 'session not found' });
+
+  // Keep this session's full parse in memory for as long as the stream is open —
+  // live ticks re-parse incrementally, which only works if the parser survives
+  // between ticks instead of being evicted by other traffic.
+  pinFile(file);
 
   res.set({
     'Content-Type': 'text/event-stream',
@@ -210,6 +263,7 @@ app.get('/api/sessions/:id/stream', (req, res) => {
     clearInterval(heartbeat);
     watcher.close();
     activityBus.off('change', onActivity);
+    unpinFile(file);
   });
 });
 

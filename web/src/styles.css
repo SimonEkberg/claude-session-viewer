@@ -2469,3 +2469,10 @@ body {
   margin: 6px 0;
   font-size: 12.5px;
 }
+
+/* Sidebar row actions: archive + delete share the small-button styling. */
+.si-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

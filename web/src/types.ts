@@ -215,6 +215,27 @@ export type Focus =
   | { type: 'errors'; label: string }
   | { type: 'tool'; tool: string; label: string };
 
+// ── Changeset (computed server-side; mirrors server/src/changeset.ts) ──────────
+
+export type DiffLine = { type: 'ctx' | 'add' | 'del'; text: string };
+
+export interface ChangeOp {
+  kind: 'write' | 'edit';
+  seq: number;
+  ts: string | null;
+  before?: string;
+  after?: string;
+  why?: { seq: number; text: string };
+}
+
+export interface ChangesetEntry {
+  path: string;
+  ops: ChangeOp[];
+  isNewFile: boolean;
+  fragmentsOnly: boolean;
+  diff: DiffLine[];
+}
+
 /** Code-review state for a session (stored server-side under DATA_DIR/reviews). */
 export type Verdict = 'approved' | 'needs-work' | 'question';
 

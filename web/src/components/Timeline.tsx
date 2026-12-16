@@ -25,6 +25,7 @@ export function Timeline({
   onClearFocus,
   jumpTo,
   onBranch,
+  onLoadEarlier,
 }: {
   session: FullSession;
   focus: Focus | null;
@@ -33,6 +34,8 @@ export function Timeline({
   jumpTo?: { seq: number; n: number } | null;
   /** Fork a linked session at this prompt, or rewind (delete from it onward). */
   onBranch?: (action: 'fork' | 'trim', uuid: string) => void;
+  /** Fetch the next page of events older than what's loaded (server-capped tail). */
+  onLoadEarlier?: () => Promise<void> | void;
 }) {
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [diffPath, setDiffPath] = useState<string | null>(null); // Write/Edit preview
@@ -40,6 +43,7 @@ export function Timeline({
   // re-rendered thousands of DOM rows. Render only the newest rows by default;
   // "show earlier" opts into the full list per session.
   const [showAll, setShowAll] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
   useEffect(() => setShowAll(false), [session.id]);
 
   // Jump from the Changeset to the exact event. The target may sit above the render
@@ -193,9 +197,24 @@ export function Timeline({
           <div className="rail-trim">
             {tailOnly && (
               <span>
-                Live view carries the latest {session.events.length.toLocaleString()} of{' '}
-                {session.eventsTotal!.toLocaleString()} events (pause Live or reopen the session for the full
-                history).{' '}
+                Loaded the latest {session.events.length.toLocaleString()} of{' '}
+                {session.eventsTotal!.toLocaleString()} events.{' '}
+                {onLoadEarlier && (
+                  <button
+                    className="chip"
+                    disabled={loadingEarlier}
+                    onClick={async () => {
+                      setLoadingEarlier(true);
+                      try {
+                        await onLoadEarlier();
+                      } finally {
+                        setLoadingEarlier(false);
+                      }
+                    }}
+                  >
+                    {loadingEarlier ? 'loading…' : '⇡ load earlier events'}
+                  </button>
+                )}{' '}
               </span>
             )}
             {hiddenRows > 0 && (
