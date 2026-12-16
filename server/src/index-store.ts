@@ -1,17 +1,52 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { SESSIONS_ROOT } from './config.js';
+import { DATA_DIR, FULL_CACHE_MAX, SESSIONS_ROOT } from './config.js';
 import { TranscriptParser, summarize, type FullSession, type SessionSummary } from './transcript.js';
+import { SummaryStore } from './summaries.js';
 
 /**
- * Discovers <project>/<session-id>.jsonl files under SESSIONS_ROOT and parses them
- * on demand. Parsed sessions are cached by mtime so re-opening a session (or the
- * SSE tail re-reading after a change) is cheap; a changed file re-parses.
+ * Discovers <project>/<session-id>.jsonl files under SESSIONS_ROOT.
+ *
+ * Two tiers of cache, deliberately asymmetric:
+ *  - SUMMARIES exist for every file, are tiny, and are persisted to disk keyed by
+ *    (mtime, size) — so listing the whole store costs no transcript reads at all
+ *    once warm, across restarts too.
+ *  - FULL sessions (parser + parsed events) exist only for files someone is
+ *    actually looking at: pinned by an open live stream, or among the most
+ *    recently opened (LRU, FULL_CACHE_MAX). Parsed events cost several times the
+ *    file size in JS objects; keeping every listed transcript fully parsed is
+ *    what used to eat the whole machine's RAM.
  */
 
-// Each file keeps its parser: parse() consumes only appended bytes, so a live tail
-// of a 70 MB session costs milliseconds per change instead of a full re-read.
-const cache = new Map<string, { mtimeMs: number; sizeBytes: number; parser: TranscriptParser; session: FullSession }>();
+// Map insertion order doubles as LRU order (re-insert on touch).
+const full = new Map<string, { mtimeMs: number; sizeBytes: number; parser: TranscriptParser; session: FullSession }>();
+// file -> number of open live streams. Pinned files are never evicted.
+const pins = new Map<string, number>();
+
+const summaries = new SummaryStore(path.join(DATA_DIR, 'summaries.json'));
+
+/** Keep a file's full parse in memory while a live stream is watching it. */
+export function pinFile(file: string): void {
+  pins.set(file, (pins.get(file) ?? 0) + 1);
+}
+
+export function unpinFile(file: string): void {
+  const n = (pins.get(file) ?? 1) - 1;
+  if (n <= 0) pins.delete(file);
+  else pins.set(file, n);
+  evict();
+}
+
+function evict(): void {
+  let over = full.size - FULL_CACHE_MAX;
+  if (over <= 0) return;
+  for (const key of full.keys()) {
+    if (over <= 0) break;
+    if (pins.has(key)) continue; // being watched — events must stay
+    full.delete(key);
+    over--;
+  }
+}
 
 export interface ProjectInfo {
   dir: string;
@@ -23,16 +58,18 @@ function listTranscriptFiles(): string[] {
   if (!fs.existsSync(SESSIONS_ROOT)) return [];
   const out: string[] = [];
   for (const projectDir of fs.readdirSync(SESSIONS_ROOT)) {
-    const full = path.join(SESSIONS_ROOT, projectDir);
+    const fullDir = path.join(SESSIONS_ROOT, projectDir);
     let stat: fs.Stats;
     try {
-      stat = fs.statSync(full);
+      stat = fs.statSync(fullDir);
     } catch {
       continue;
     }
     if (!stat.isDirectory()) continue;
-    for (const f of fs.readdirSync(full)) {
-      if (f.endsWith('.jsonl')) out.push(path.join(full, f));
+    // Note: only files directly in the project dir — <project>/archive/ is where
+    // archived transcripts live, and subdirectories are naturally skipped here.
+    for (const f of fs.readdirSync(fullDir)) {
+      if (f.endsWith('.jsonl')) out.push(path.join(fullDir, f));
     }
   }
   return out;
@@ -44,16 +81,54 @@ export function getSession(id: string): FullSession | null {
   return loadFile(file);
 }
 
+/** Full parse (events included). Enters the LRU; keeps the summary store fresh. */
 export function loadFile(file: string): FullSession {
   const stat = fs.statSync(file);
-  const hit = cache.get(file);
-  if (hit && hit.mtimeMs === stat.mtimeMs && hit.sizeBytes === stat.size) return hit.session;
+  const hit = full.get(file);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.sizeBytes === stat.size) {
+    full.delete(file); // LRU bump
+    full.set(file, hit);
+    return hit.session;
+  }
   // Reuse the existing parser when we have one — parse() reads only the appended
   // bytes (and resets itself if the file shrank or was replaced).
   const parser = hit?.parser ?? new TranscriptParser(file);
   const session = parser.parse();
-  cache.set(file, { mtimeMs: stat.mtimeMs, sizeBytes: stat.size, parser, session });
+  full.delete(file);
+  full.set(file, { mtimeMs: stat.mtimeMs, sizeBytes: stat.size, parser, session });
+  summaries.put(file, stat, summarize(session));
+  evict();
   return session;
+}
+
+/**
+ * Cheap summary for the session list. Resolution order: live full parse → persisted
+ * summary → parse. A cold file (not touched in a while) is parsed ONCE and only its
+ * summary is kept — the events are dropped on the floor; a recently-written file is
+ * routed through the full LRU instead, because it will change again in a moment and
+ * the incremental parser makes the next refresh nearly free.
+ */
+function summaryFor(file: string): SessionSummary | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return null;
+  }
+
+  const hit = full.get(file);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.sizeBytes === stat.size) return summarize(hit.session);
+
+  const cached = summaries.get(file, { mtimeMs: stat.mtimeMs, size: stat.size });
+  if (cached) return cached;
+
+  const likelyLive = hit != null || Date.now() - stat.mtimeMs < 10 * 60_000;
+  if (likelyLive) return summarize(loadFile(file));
+
+  // Cold file: one-shot parse, keep only the summary.
+  const summary = summarize(new TranscriptParser(file).parse());
+  summaries.put(file, { mtimeMs: stat.mtimeMs, size: stat.size }, summary);
+  return summary;
 }
 
 export function findFile(id: string): string | null {
@@ -61,10 +136,10 @@ export function findFile(id: string): string | null {
   // Fast path: a previously-parsed file — but verify it still exists. If it was
   // deleted or moved outside this tool, drop the stale cache entry and fall
   // through, so callers get a clean null → 404 instead of a later ENOENT → 500.
-  for (const file of cache.keys()) {
+  for (const file of full.keys()) {
     if (path.basename(file) === wanted) {
       if (fs.existsSync(file)) return file;
-      cache.delete(file);
+      full.delete(file);
     }
   }
   for (const file of listTranscriptFiles()) {
@@ -77,16 +152,16 @@ export function listSessions(projectDir?: string): SessionSummary[] {
   const files = listTranscriptFiles().filter(
     (f) => !projectDir || path.basename(path.dirname(f)) === projectDir,
   );
-  const summaries = files.map((f) => {
+  const result: SessionSummary[] = [];
+  for (const f of files) {
     try {
-      return summarize(loadFile(f));
+      const s = summaryFor(f);
+      if (s) result.push(s);
     } catch {
-      return null;
+      /* unreadable/corrupt file — skip it rather than failing the whole list */
     }
-  });
-  return summaries
-    .filter((s): s is SessionSummary => !!s)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  }
+  return result.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
 /**
@@ -107,7 +182,8 @@ export function deleteSession(id: string): { deleted: string[] } {
 
   const deleted: string[] = [];
   fs.rmSync(resolved, { force: true });
-  cache.delete(file);
+  full.delete(file);
+  summaries.delete(file);
   deleted.push(resolved);
 
   // Some sessions have a companion "<id>/" directory next to the .jsonl.
@@ -123,6 +199,47 @@ export function deleteSession(id: string): { deleted: string[] } {
     }
   }
   return { deleted };
+}
+
+/**
+ * Move one transcript (and its companion dir) into <project>/archive/ — testable
+ * core that takes explicit paths; route-level checks live in archiveSession.
+ */
+export function archiveFile(file: string, id: string): { archived: string } {
+  const dir = path.join(path.dirname(file), 'archive');
+  fs.mkdirSync(dir, { recursive: true });
+  const dest = path.join(dir, path.basename(file));
+  fs.renameSync(file, dest);
+
+  const companion = path.join(path.dirname(file), id);
+  try {
+    if (fs.existsSync(companion) && fs.statSync(companion).isDirectory()) {
+      fs.renameSync(companion, path.join(dir, id));
+    }
+  } catch {
+    /* companion move is best-effort — the transcript is what matters */
+  }
+  return { archived: dest };
+}
+
+/**
+ * Archive = move the transcript into the project's archive/ subfolder, which the
+ * scanner skips. Reversible by hand (move the file back up); nothing is deleted.
+ * This is how a finished 100+ MB session stops costing list time and heap forever.
+ */
+export function archiveSession(id: string): { archived: string } {
+  const file = findFile(id);
+  if (!file) throw Object.assign(new Error('session not found'), { code: 404 });
+
+  const root = path.resolve(SESSIONS_ROOT) + path.sep;
+  if (!path.resolve(file).startsWith(root)) {
+    throw Object.assign(new Error('refusing to move outside the sessions root'), { code: 400 });
+  }
+
+  const result = archiveFile(file, id);
+  full.delete(file);
+  summaries.delete(file);
+  return result;
 }
 
 // projectSlug is lossy (it replaces '/', '\' and ':' all with '-'), so a project
