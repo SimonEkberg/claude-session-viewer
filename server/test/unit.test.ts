@@ -243,3 +243,170 @@ describe('follow-up queue', () => {
     assert.equal(queuedCount(id), 0);
   });
 });
+
+// ─────────────────────────────── incremental parsing ────────────────────────────
+
+describe('incremental parsing', () => {
+  test('chunked appends produce exactly the same session as a full parse', async () => {
+    const { TranscriptParser, parseSession } = await import('../src/transcript.js');
+    const { file } = fixture();
+    const data = fs.readFileSync(file);
+    const copy = file.replace('.jsonl', '-inc.jsonl');
+    fs.writeFileSync(copy, '');
+    const inc = new TranscriptParser(copy);
+    // deliberately brutal chunking: 7-byte slices cut lines AND multi-byte chars
+    for (let pos = 0; pos < data.length; pos += 7) {
+      fs.appendFileSync(copy, data.subarray(pos, pos + 7));
+      inc.parse();
+    }
+    assert.equal(JSON.stringify(inc.parse()), JSON.stringify(parseSession(copy)));
+  });
+
+  test('a truncated/replaced file resets to a clean full parse', async () => {
+    const { TranscriptParser } = await import('../src/transcript.js');
+    const { file } = fixture();
+    const copy = file.replace('.jsonl', '-trunc.jsonl');
+    fs.copyFileSync(file, copy);
+    const p = new TranscriptParser(copy);
+    const before = p.parse();
+    fs.writeFileSync(copy, JSON.stringify({ type: 'user', timestamp: '2026-10-23T10:00:00Z', message: { role: 'user', content: 'fresh start' } }) + '\n');
+    const after = p.parse();
+    assert.ok(before.events.length > after.events.length);
+    assert.equal(after.counts.prompts, 1);
+    assert.equal(after.title, 'fresh start');
+  });
+});
+
+// ─────────────────────────────── lastError (why a session stopped) ──────────────
+
+describe('lastError', () => {
+  test('a session whose last word is an API error reports why it stopped', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csv-err-'));
+    const file = path.join(dir, 'ee000000-0000-0000-0000-000000000000.jsonl');
+    const lines = [
+      { type: 'user', timestamp: '2026-10-23T08:00:00Z', message: { role: 'user', content: 'go' } },
+      { type: 'assistant', timestamp: '2026-10-23T08:01:00Z', isApiErrorMessage: true,
+        message: { id: 'e1', model: '<synthetic>', content: [{ type: 'text', text: "You've hit your session limit · resets 2pm" }] } },
+    ];
+    fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const s = parseSession(file);
+    assert.ok(s.lastError);
+    assert.match(s.lastError!.text, /session limit/);
+  });
+
+  test('…but a later successful turn clears it', () => {
+    // the main fixture ends with a real Fable turn after its synthetic error line
+    const { file } = fixture();
+    assert.equal(parseSession(file).lastError, null);
+  });
+});
+
+// ─────────────────────────────── review notes ───────────────────────────────────
+
+describe('review notes', () => {
+  // Uses the real DATA_DIR (config is loaded before env could change), so the id is
+  // clearly synthetic and the file is removed afterwards.
+  const id = '00000000-0000-4000-8000-00000000test';
+
+  test('set, merge, clear round-trip', async (t) => {
+    const { getReview, setFileReview } = await import('../src/reviews.js');
+    t.after(() => {
+      try {
+        fs.rmSync(path.join(os.homedir(), '.claude-session-viewer', 'reviews', `${id}.json`), { force: true });
+      } catch {
+        /* already gone */
+      }
+    });
+
+    assert.deepEqual(getReview(id).files, {});
+    let r = setFileReview(id, 'src/a.ts', 'needs-work', 'rename this');
+    assert.equal(r.files['src/a.ts'].verdict, 'needs-work');
+    r = setFileReview(id, 'src/a.ts', 'approved', 'rename this'); // verdict change keeps the note
+    assert.equal(r.files['src/a.ts'].verdict, 'approved');
+    assert.equal(r.files['src/a.ts'].note, 'rename this');
+    r = setFileReview(id, 'src/a.ts', null, ''); // clear removes the entry entirely
+    assert.ok(!('src/a.ts' in r.files));
+    assert.equal(getReview(id).files['src/a.ts'], undefined);
+  });
+
+  test('invalid verdicts are rejected; notes are capped', async () => {
+    const { setFileReview } = await import('../src/reviews.js');
+    assert.throws(() => setFileReview(id, 'x', 'meh' as never, ''), /invalid verdict/);
+    const r = setFileReview(id, 'x', 'question', 'y'.repeat(9000));
+    assert.equal(r.files['x'].note.length, 4000);
+    setFileReview(id, 'x', null, ''); // clean up the entry
+  });
+});
+
+// ─────────────────────────────── fork & rewind ───────────────────────────────────
+
+describe('fork & rewind', () => {
+  // A 2-turn transcript with uuids, like the CLI writes. The cut point is prompt u3.
+  function branchFixture() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csv-branch-'));
+    const id = 'bb000000-0000-4000-8000-0000000btest';
+    const file = path.join(dir, `${id}.jsonl`);
+    const lines = [
+      { type: 'user', uuid: 'u1', sessionId: id, timestamp: '2026-10-30T08:00:00Z', cwd: 'C:/x', message: { role: 'user', content: 'first idea' } },
+      { type: 'assistant', uuid: 'a1', sessionId: id, timestamp: '2026-10-30T08:01:00Z', message: { id: 'm1', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'done first' }] } },
+      { type: 'user', uuid: 'u3', sessionId: id, timestamp: '2026-10-30T08:02:00Z', message: { role: 'user', content: 'wrong turn — chase the bad idea' } },
+      { type: 'assistant', uuid: 'a3', sessionId: id, timestamp: '2026-10-30T08:03:00Z', message: { id: 'm3', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'chased it' }] } },
+    ];
+    fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    return { dir, id, file };
+  }
+
+  test('rewind truncates at the prompt and backs up the removed tail', async (t) => {
+    const { trimSession } = await import('../src/branch.js');
+    const { id, file } = branchFixture();
+    const before = parseSession(file);
+    assert.equal(before.counts.prompts, 2);
+
+    const r = trimSession(file, id, 'u3');
+    t.after(() => fs.rmSync(r.backup, { force: true }));
+
+    const after = parseSession(file);
+    assert.equal(after.counts.prompts, 1); // the bad turn is gone
+    assert.equal(after.events.at(-1)?.text, 'done first');
+    assert.match(r.promptExcerpt, /wrong turn/);
+    // the backup holds exactly what was removed, so a wrong rewind is recoverable
+    const backup = fs.readFileSync(r.backup, 'utf8');
+    assert.match(backup, /chase the bad idea/);
+    assert.match(backup, /chased it/);
+    assert.equal(Buffer.byteLength(backup), r.removedBytes);
+  });
+
+  test('rewinding at the first prompt is refused (would empty the session)', async () => {
+    const { trimSession } = await import('../src/branch.js');
+    const { id, file } = branchFixture();
+    assert.throws(() => trimSession(file, id, 'u1'), /first prompt/);
+    assert.throws(() => trimSession(file, id, 'nope'), /not found/);
+  });
+
+  test('fork copies the prefix under a new id and records the lineage link', async (t) => {
+    const { forkSession, lineageFor, removeForkLink } = await import('../src/branch.js');
+    const { id, file } = branchFixture();
+    const r = forkSession(file, id, 'u3');
+    t.after(() => {
+      removeForkLink(r.id);
+      fs.rmSync(r.filePath, { force: true });
+    });
+
+    // original untouched
+    assert.equal(parseSession(file).counts.prompts, 2);
+    // fork = everything before the cut, rewritten to the new session id
+    const forked = parseSession(r.filePath);
+    assert.equal(forked.counts.prompts, 1);
+    assert.equal(forked.events.at(-1)?.text, 'done first');
+    for (const line of fs.readFileSync(r.filePath, 'utf8').trim().split('\n')) {
+      assert.equal(JSON.parse(line).sessionId, r.id);
+    }
+    // lineage is recorded both ways
+    assert.equal(lineageFor(r.id).forkedFrom?.id, id);
+    assert.ok(lineageFor(id).forks.some((f) => f.id === r.id));
+    assert.match(lineageFor(r.id).forkedFrom!.promptExcerpt, /wrong turn/);
+    // and a deleted fork's link goes away
+    assert.equal(removeForkLink(r.id), true);
+    assert.equal(lineageFor(r.id).forkedFrom, null);
+  });
+});

@@ -45,6 +45,17 @@ export const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
  * which is what silently killed every >10-minute background reviewer agent.
  * Default here: 60 minutes. 0 = wait indefinitely (the CLI's documented opt-out).
  */
+/**
+ * How many trailing events a LIVE (SSE) session snapshot carries. A 60+ MB session
+ * serializes to ~8 MB of JSON; pushing that to the browser on every change is what
+ * makes big live sessions feel slow. The live view only needs the tail — the full
+ * list is still served by GET /api/sessions/:id. 0 = uncapped.
+ */
+export const SSE_EVENT_CAP = (() => {
+  const n = Number(process.env.SSE_EVENT_CAP);
+  return Number.isFinite(n) && n >= 0 ? n : 2000;
+})();
+
 export const BG_WAIT_CEILING_MS = (() => {
   const n = Number(process.env.BG_WAIT_CEILING_MS);
   return Number.isFinite(n) && n >= 0 ? n : 3_600_000;

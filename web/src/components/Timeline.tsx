@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { Focus, FullSession, NormEvent } from '../types';
 import { clock, fileName, bytes, TOOL_ICON } from '../util';
 import { DiffDialog } from './DiffDialog';
@@ -23,13 +23,42 @@ export function Timeline({
   session,
   focus,
   onClearFocus,
+  jumpTo,
+  onBranch,
 }: {
   session: FullSession;
   focus: Focus | null;
   onClearFocus: () => void;
+  /** Scroll to this event (from the Changeset's ↗ links); n distinguishes repeats. */
+  jumpTo?: { seq: number; n: number } | null;
+  /** Fork a linked session at this prompt, or rewind (delete from it onward). */
+  onBranch?: (action: 'fork' | 'trim', uuid: string) => void;
 }) {
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [diffPath, setDiffPath] = useState<string | null>(null); // Write/Edit preview
+  // Big sessions (5000+ events) made the whole app feel slow: every snapshot
+  // re-rendered thousands of DOM rows. Render only the newest rows by default;
+  // "show earlier" opts into the full list per session.
+  const [showAll, setShowAll] = useState(false);
+  useEffect(() => setShowAll(false), [session.id]);
+
+  // Jump from the Changeset to the exact event. The target may sit above the render
+  // cap, so un-cap first, then scroll once the row exists; flash it so the eye lands.
+  useEffect(() => {
+    if (!jumpTo) return;
+    setShowAll(true);
+    stick.current = false; // don't let auto-scroll yank us back to the bottom
+    const t = setTimeout(() => {
+      const el = document.querySelector(`[data-seq="${jumpTo.seq}"]`);
+      if (el) {
+        el.scrollIntoView({ block: 'center' });
+        el.classList.add('row-flash');
+        setTimeout(() => el.classList.remove('row-flash'), 2200);
+      }
+    }, 60);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpTo?.n]);
 
   // Pair each tool_result to its originating tool_call so we render action→result as one unit.
   const resultFor = useMemo(() => {
@@ -61,15 +90,25 @@ export function Timeline({
     }
   };
 
-  const visible = session.events.filter((e) => {
-    if (e.kind === 'tool_result') return false; // folded into its tool_call
-    if (focus) return matchesFocus(e); // focus overrides the chip filters
-    if (e.kind === 'reasoning') return filters.reasoning;
-    if (e.kind === 'tool_call') return filters.tools;
-    if (e.kind === 'assistant_text') return filters.text;
-    if (e.kind === 'user_prompt') return e.injected ? filters.injected : filters.prompts;
-    return true;
-  });
+  // Memoized so state flips that don't change the data (scroll position, diff
+  // dialog) never re-filter thousands of events.
+  const { rendered, hiddenRows, visibleCount } = useMemo(() => {
+    const visible = session.events.filter((e) => {
+      if (e.kind === 'tool_result') return false; // folded into its tool_call
+      if (focus) return matchesFocus(e); // focus overrides the chip filters
+      if (e.kind === 'reasoning') return filters.reasoning;
+      if (e.kind === 'tool_call') return filters.tools;
+      if (e.kind === 'assistant_text') return filters.text;
+      if (e.kind === 'user_prompt') return e.injected ? filters.injected : filters.prompts;
+      return true;
+    });
+    // DOM row cap (independent of the server-side live-snapshot cap).
+    const RENDER_CAP = 1200;
+    const r = showAll || visible.length <= RENDER_CAP ? visible : visible.slice(-RENDER_CAP);
+    return { rendered: r, hiddenRows: visible.length - r.length, visibleCount: visible.length };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, focus, filters, showAll]);
+  const tailOnly = session.eventsTotal != null && session.eventsTotal > session.events.length;
 
   // --- Land on the latest row automatically ---------------------------------
   const endRef = useRef<HTMLDivElement>(null);
@@ -116,7 +155,7 @@ export function Timeline({
       {focus && (
         <div className="focus-banner">
           <span>
-            Inspecting <b>{focus.label}</b> — {visible.length} {visible.length === 1 ? 'event' : 'events'}
+            Inspecting <b>{focus.label}</b> — {visibleCount} {visibleCount === 1 ? 'event' : 'events'}
           </span>
           <button className="chip on" onClick={onClearFocus}>
             ✕ clear
@@ -145,18 +184,42 @@ export function Timeline({
           </button>
         ))}
         <span className="filters-count">
-          {visible.length} / {shownable} events
+          {visibleCount} / {shownable} events
         </span>
       </div>
 
       <div className="rail">
-        {visible.map((e) => (
-          <Row
-            key={e.seq}
-            e={e}
-            result={e.toolUseId ? resultFor.get(e.toolUseId) : undefined}
-            onPreview={setDiffPath}
-          />
+        {(hiddenRows > 0 || tailOnly) && (
+          <div className="rail-trim">
+            {tailOnly && (
+              <span>
+                Live view carries the latest {session.events.length.toLocaleString()} of{' '}
+                {session.eventsTotal!.toLocaleString()} events (pause Live or reopen the session for the full
+                history).{' '}
+              </span>
+            )}
+            {hiddenRows > 0 && (
+              <>
+                <span>
+                  Showing the newest {rendered.length.toLocaleString()} rows, {hiddenRows.toLocaleString()} earlier
+                  hidden for speed.
+                </span>
+                <button className="chip" onClick={() => setShowAll(true)}>
+                  show earlier rows
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {rendered.map((e) => (
+          <div key={e.seq} data-seq={e.seq} className="row-anchor">
+            <MemoRow
+              e={e}
+              result={e.toolUseId ? resultFor.get(e.toolUseId) : undefined}
+              onPreview={setDiffPath}
+              onBranch={onBranch}
+            />
+          </div>
         ))}
         <div ref={endRef} className="rail-end" />
       </div>
@@ -179,15 +242,84 @@ export function Timeline({
   );
 }
 
-function Row({ e, result, onPreview }: { e: NormEvent; result?: NormEvent; onPreview?: (path: string) => void }) {
+/**
+ * A transcript event is immutable once written (the file is append-only), so a row
+ * identified by its seq only ever changes when its tool_result lands. Comparing by
+ * seq instead of object identity lets every unchanged row skip re-rendering — each
+ * live snapshot is a fresh parse with all-new object identities, so without this,
+ * every tick re-rendered every visible row, enough main-thread work to make typing
+ * in the composer lag behind the keyboard.
+ */
+const MemoRow = memo(
+  Row,
+  (a, b) =>
+    a.e.seq === b.e.seq &&
+    (a.result?.seq ?? -1) === (b.result?.seq ?? -1) &&
+    a.onPreview === b.onPreview &&
+    a.onBranch === b.onBranch,
+);
+
+function Row({
+  e,
+  result,
+  onPreview,
+  onBranch,
+}: {
+  e: NormEvent;
+  result?: NormEvent;
+  onPreview?: (path: string) => void;
+  onBranch?: (action: 'fork' | 'trim', uuid: string) => void;
+}) {
+  // Rewind is destructive (the tail is backed up, but the session loses it), so it
+  // takes an inline confirm — same pattern as deleting a session in the sidebar.
+  const [confirmTrim, setConfirmTrim] = useState(false);
   if (e.kind === 'user_prompt') {
+    const branchable = !e.injected && !e.isSidechain && !!e.uuid && !!onBranch;
     return (
       <Node dotClass={e.injected ? 'dot-system' : 'dot-prompt'} sidechain={e.isSidechain} ts={e.ts}>
         <div className={`card ${e.injected ? 'card-system' : 'card-prompt'}`}>
           <div className="card-head">
             <span className="glyph">{e.injected ? '⚙' : '👤'}</span>
             <span className="card-title">{e.injected ? 'System / injected' : 'User prompt'}</span>
+            {branchable && !confirmTrim && (
+              <span className="prompt-actions">
+                <button
+                  className="btn tiny"
+                  title="Fork: start a new linked session with the context up to (not including) this prompt — the original stays untouched"
+                  onClick={() => onBranch!('fork', e.uuid!)}
+                >
+                  ⑂ fork
+                </button>
+                <button
+                  className="btn tiny trim-btn"
+                  title="Rewind: delete this prompt and everything after it from the session (the removed part is backed up)"
+                  onClick={() => setConfirmTrim(true)}
+                >
+                  ✂ rewind
+                </button>
+              </span>
+            )}
           </div>
+          {confirmTrim && (
+            <div className="trim-confirm">
+              <span>
+                Delete this prompt and <b>everything after it</b> from the session? The removed part is backed up
+                server-side.
+              </span>
+              <button
+                className="si-del-yes"
+                onClick={() => {
+                  setConfirmTrim(false);
+                  onBranch!('trim', e.uuid!);
+                }}
+              >
+                Rewind to here
+              </button>
+              <button className="si-del-no" onClick={() => setConfirmTrim(false)}>
+                Cancel
+              </button>
+            </div>
+          )}
           <Collapsible text={e.text || ''} lines={e.injected ? 2 : 8} />
         </div>
       </Node>

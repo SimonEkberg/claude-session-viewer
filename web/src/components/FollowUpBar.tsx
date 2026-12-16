@@ -29,12 +29,15 @@ export function FollowUpBar({
   active,
   queuedHint,
   models = MODELS,
+  inject,
 }: {
   session: FullSession;
   onSent: () => void;
   active?: boolean; // a turn is already running for this session
   queuedHint?: number; // queue size per the live activity feed — triggers a refresh
   models?: ModelChoice[]; // live list from /api/models; static fallback otherwise
+  /** Text pushed into the composer from elsewhere (review findings, explain-this). */
+  inject?: { text: string; n: number } | null;
 }) {
   const [prompt, setPrompt] = useState(() => localStorage.getItem(draftKey(session.id)) ?? '');
   // Defaults to '' = "Session default" (keep whatever model this session runs). A
@@ -69,6 +72,16 @@ export function FollowUpBar({
       });
   }, [session.id]);
   useEffect(refreshQueue, [refreshQueue, active, queuedHint]);
+
+  // Text handed over from the Changeset (review findings, teach-me prompts) is
+  // APPENDED to whatever is already drafted, never replacing it, and the composer
+  // takes focus so the hand-off is visible.
+  useEffect(() => {
+    if (!inject) return;
+    setPrompt((p) => (p.trim() ? p.replace(/\s*$/, '') + '\n\n' : '') + inject.text);
+    taRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inject?.n]);
 
   // Auto-grow the textarea up to a cap.
   const grow = () => {
