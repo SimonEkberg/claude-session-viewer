@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { SESSIONS_ROOT } from './config.js';
-import { parseSession, summarize, type FullSession, type SessionSummary } from './transcript.js';
+import { TranscriptParser, summarize, type FullSession, type SessionSummary } from './transcript.js';
 
 /**
  * Discovers <project>/<session-id>.jsonl files under SESSIONS_ROOT and parses them
@@ -9,7 +9,9 @@ import { parseSession, summarize, type FullSession, type SessionSummary } from '
  * SSE tail re-reading after a change) is cheap; a changed file re-parses.
  */
 
-const cache = new Map<string, { mtimeMs: number; session: FullSession }>();
+// Each file keeps its parser: parse() consumes only appended bytes, so a live tail
+// of a 70 MB session costs milliseconds per change instead of a full re-read.
+const cache = new Map<string, { mtimeMs: number; sizeBytes: number; parser: TranscriptParser; session: FullSession }>();
 
 export interface ProjectInfo {
   dir: string;
@@ -43,11 +45,14 @@ export function getSession(id: string): FullSession | null {
 }
 
 export function loadFile(file: string): FullSession {
-  const mtimeMs = fs.statSync(file).mtimeMs;
+  const stat = fs.statSync(file);
   const hit = cache.get(file);
-  if (hit && hit.mtimeMs === mtimeMs) return hit.session;
-  const session = parseSession(file);
-  cache.set(file, { mtimeMs, session });
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.sizeBytes === stat.size) return hit.session;
+  // Reuse the existing parser when we have one — parse() reads only the appended
+  // bytes (and resets itself if the file shrank or was replaced).
+  const parser = hit?.parser ?? new TranscriptParser(file);
+  const session = parser.parse();
+  cache.set(file, { mtimeMs: stat.mtimeMs, sizeBytes: stat.size, parser, session });
   return session;
 }
 

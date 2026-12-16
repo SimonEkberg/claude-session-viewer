@@ -1,16 +1,19 @@
 import express from 'express';
+import compression from 'compression';
 import cors from 'cors';
 import chokidar from 'chokidar';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PORT, HOST, CORS_ORIGINS, SESSIONS_ROOT, AUTH_MODE, ALLOWED_LOGINS } from './config.js';
+import { PORT, HOST, CORS_ORIGINS, SESSIONS_ROOT, AUTH_MODE, ALLOWED_LOGINS, SSE_EVENT_CAP, DATA_DIR } from './config.js';
 import { deleteSession, findFile, getSession, listProjects, listSessions, loadFile } from './index-store.js';
 import { buildReview, reviewToMarkdown } from './review.js';
 import { launchSession, resumeSession, expectedFilePath, stopSession, validateModelMode } from './launch.js';
 import { clearQueued, getQueued, queuedCount, setQueued, startQueueRunner } from './queue.js';
 import { modelOptions } from './models.js';
+import { getReview, setFileReview, type Verdict } from './reviews.js';
+import { allLinks, forkSession, lineageFor, removeForkLink, trimSession } from './branch.js';
 import { getPeers, setPeers } from './peers.js';
 import { listDir } from './fsbrowse.js';
 import { revealInFileManager } from './reveal.js';
@@ -19,6 +22,14 @@ import { usageWindows } from './usage.js';
 import { activityBus, isActive, activeIds } from './activity.js';
 
 const app = express();
+// gzip everything EXCEPT the SSE streams (compression buffers them, which would
+// stall live updates). The big win is session JSON: a 60 MB transcript's ~8 MB
+// payload shrinks ~10× on the wire, which is most of what a phone downloads.
+app.use(
+  compression({
+    filter: (req, res) => !req.path.endsWith('/stream') && compression.filter(req, res),
+  }),
+);
 // Only the app's own UI origin may call this API from a browser (not arbitrary
 // sites). Same-origin / no-Origin requests (the Vite proxy, curl) are unaffected.
 app.use(cors({ origin: CORS_ORIGINS, credentials: true }));
@@ -62,13 +73,15 @@ app.get('/api/models', (_req, res) => {
 
 app.get('/api/sessions', (req, res) => {
   const project = typeof req.query.project === 'string' ? req.query.project : undefined;
-  res.json({ sessions: listSessions(project) });
+  // One forks.json read for the whole list — lineage badges in the sidebar.
+  const links = allLinks();
+  res.json({ sessions: listSessions(project).map((s) => ({ ...s, ...lineageFor(s.id, links) })) });
 });
 
 app.get('/api/sessions/:id', (req, res) => {
   const session = getSession(req.params.id);
   if (!session) return res.status(404).json({ error: 'session not found' });
-  res.json(session);
+  res.json({ ...session, ...lineageFor(session.id) });
 });
 
 // Delete a session's transcript. Guards: strict id format (no path chars), and
@@ -79,6 +92,7 @@ app.delete('/api/sessions/:id', (req, res) => {
   if (isActive(id)) return res.status(409).json({ error: 'session is running — stop it before deleting' });
   try {
     const result = deleteSession(id);
+    removeForkLink(id); // a deleted fork's lineage chip must not outlive it
     res.json({ ok: true, ...result });
   } catch (err) {
     const code = (err as { code?: number })?.code;
@@ -124,7 +138,16 @@ app.get('/api/sessions/:id/stream', (req, res) => {
     try {
       if (!fs.existsSync(file)) return; // not created yet (freshly launched)
       const session = loadFile(file);
-      res.write(`event: session\ndata: ${JSON.stringify(session)}\n\n`);
+      // Live snapshots go out on every change, so ship only the event TAIL for huge
+      // sessions — pushing ~8 MB of JSON per tick is what made big live sessions
+      // feel slow. Counts/usage/files are whole-session either way, and the full
+      // event list is still one GET /api/sessions/:id away. eventsTotal tells the
+      // UI the view is a tail so it can say so.
+      const payload =
+        SSE_EVENT_CAP > 0 && session.events.length > SSE_EVENT_CAP
+          ? { ...session, events: session.events.slice(-SSE_EVENT_CAP), eventsTotal: session.events.length }
+          : session;
+      res.write(`event: session\ndata: ${JSON.stringify({ ...payload, ...lineageFor(id) })}\n\n`);
     } catch (err) {
       // Named 'srv-error' so it doesn't collide with EventSource's built-in
       // connection 'error' event on the client.
@@ -274,6 +297,74 @@ app.post('/api/sessions/:id/stop', (req, res) => {
 
 // The follow-up parked while a turn runs: what's waiting, and a way to call it off
 // before it fires.
+// Your code-review state for a session: per changed file, a verdict + note. Kept
+// server-side so a review started on the desktop continues on the phone.
+app.get('/api/sessions/:id/review-notes', (req, res) => {
+  const id = req.params.id;
+  if (!/^[0-9a-fA-F-]{8,64}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
+  res.json(getReview(id));
+});
+
+app.put('/api/sessions/:id/review-notes/file', (req, res) => {
+  const id = req.params.id;
+  if (!/^[0-9a-fA-F-]{8,64}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
+  const fp = req.body?.path;
+  if (typeof fp !== 'string' || !fp || fp.length > 1024) {
+    return res.status(400).json({ error: 'path is required (the changed file the note is about)' });
+  }
+  const verdict = req.body?.verdict ?? null;
+  try {
+    res.json(setFileReview(id, fp, verdict as Verdict | null, String(req.body?.note ?? '')));
+  } catch (err) {
+    res.status(400).json({ error: String(err instanceof Error ? err.message : err) });
+  }
+});
+
+// Rewind: delete a prompt and everything after it from the transcript. The removed
+// tail is backed up under DATA_DIR/trims first. Refused while a turn is running —
+// truncating a file the CLI is appending to would corrupt it.
+app.post('/api/sessions/:id/trim', (req, res) => {
+  const id = req.params.id;
+  if (!/^[0-9a-fA-F-]{8,64}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
+  const uuid = req.body?.uuid;
+  if (typeof uuid !== 'string' || !/^[0-9a-fA-F-]{8,64}$/.test(uuid)) {
+    return res.status(400).json({ error: 'uuid of the prompt to rewind to is required' });
+  }
+  if (isActive(id)) return res.status(409).json({ error: 'a turn is running — stop it before rewinding' });
+  const file = findFile(id);
+  if (!file) return res.status(404).json({ error: 'session not found' });
+  try {
+    res.json({ ok: true, ...trimSession(file, id, uuid) });
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    res.status(code === 404 ? 404 : code === 400 ? 400 : 500).json({
+      error: String(err instanceof Error ? err.message : err),
+    });
+  }
+});
+
+// Fork: a NEW session seeded with this session's context up to (not including) the
+// chosen prompt. The original is untouched, so forking is safe even mid-turn — the
+// prefix being copied is already written and immutable.
+app.post('/api/sessions/:id/fork', (req, res) => {
+  const id = req.params.id;
+  if (!/^[0-9a-fA-F-]{8,64}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
+  const uuid = req.body?.uuid;
+  if (typeof uuid !== 'string' || !/^[0-9a-fA-F-]{8,64}$/.test(uuid)) {
+    return res.status(400).json({ error: 'uuid of the prompt to fork at is required' });
+  }
+  const file = findFile(id);
+  if (!file) return res.status(404).json({ error: 'session not found' });
+  try {
+    res.json(forkSession(file, id, uuid));
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    res.status(code === 404 ? 404 : code === 400 ? 400 : 500).json({
+      error: String(err instanceof Error ? err.message : err),
+    });
+  }
+});
+
 app.get('/api/sessions/:id/queue', (req, res) => {
   const id = req.params.id;
   if (!/^[0-9a-fA-F-]{8,64}$/.test(id)) return res.status(400).json({ error: 'invalid session id' });
@@ -388,6 +479,22 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   const status = err?.status || err?.statusCode || 500;
   res.status(status).json({ error: String(err?.message || err) });
 });
+
+// Last-resort crash logging: for a single-user tool, limping with a logged stack
+// beats dying silently. Dead-socket EPIPE noise from closed SSE clients lands here
+// instead of taking the process down.
+const CRASH_LOG = path.join(DATA_DIR, 'logs', 'server-errors.log');
+function logCrash(kind: string, err: unknown): void {
+  try {
+    fs.mkdirSync(path.dirname(CRASH_LOG), { recursive: true });
+    fs.appendFileSync(CRASH_LOG, `${new Date().toISOString()} ${kind}: ${err instanceof Error ? err.stack : String(err)}\n`);
+  } catch {
+    /* even crash logging can fail — console below still fires */
+  }
+  console.error(`[${kind}]`, err);
+}
+process.on('uncaughtException', (e) => logCrash('uncaughtException', e));
+process.on('unhandledRejection', (e) => logCrash('unhandledRejection', e));
 
 // Fail closed before binding if the RCE endpoints would be exposed without the gate.
 assertSafeExposure();

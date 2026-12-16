@@ -80,8 +80,11 @@ function listenerPids(port) {
   ];
 }
 
+// Deliberately NOT a tree kill: running claude turns are children of the old
+// server, but they log to files (not pipes) and survive its death — a tree kill
+// would murder every in-flight turn just to free the port.
 function kill(pid) {
-  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore' });
   else spawnSync('kill', ['-9', String(pid)], { stdio: 'ignore' });
 }
 

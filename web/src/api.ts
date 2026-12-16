@@ -6,6 +6,8 @@ import type {
   ProjectInfo,
   PromptImage,
   QueuedTurn,
+  SessionReview,
+  Verdict,
   ResumeResult,
   SessionSummary,
   UsageWindowsResponse,
@@ -131,6 +133,40 @@ export const api = {
   /** Kill the in-flight turn (the claude process the viewer spawned). */
   stop: async (id: string): Promise<{ stopped: boolean }> => {
     const r = await fetch(`/api/sessions/${id}/stop`, { method: 'POST' });
+    if (!r.ok) throw new Error(await errText(r));
+    return r.json();
+  },
+  /** Your code-review verdicts + notes for a session (server-side, follows devices). */
+  reviewNotes: (id: string) => j<SessionReview>(`/api/sessions/${id}/review-notes`),
+  setReviewNote: async (
+    id: string,
+    body: { path: string; verdict: Verdict | null; note: string },
+  ): Promise<SessionReview> => {
+    const r = await fetch(`/api/sessions/${id}/review-notes/file`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error(await errText(r));
+    return r.json();
+  },
+  /** Rewind: delete a prompt + everything after it (server backs the tail up first). */
+  trim: async (id: string, uuid: string): Promise<{ ok: true; removedBytes: number; backup: string }> => {
+    const r = await fetch(`/api/sessions/${id}/trim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uuid }),
+    });
+    if (!r.ok) throw new Error(await errText(r));
+    return r.json();
+  },
+  /** Fork: a new linked session seeded with the context up to (not incl.) the prompt. */
+  fork: async (id: string, uuid: string): Promise<{ id: string; filePath: string }> => {
+    const r = await fetch(`/api/sessions/${id}/fork`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uuid }),
+    });
     if (!r.ok) throw new Error(await errText(r));
     return r.json();
   },

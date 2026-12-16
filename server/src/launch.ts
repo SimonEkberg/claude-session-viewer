@@ -159,7 +159,31 @@ export function stopSession(id: string): boolean {
   return true;
 }
 
-function trackChild(child: ChildProcess, id: string, tag: string): void {
+/**
+ * File descriptor for a session's turn log (DATA_DIR/logs/<id>.log, append).
+ *
+ * Child stdout/stderr go to this FILE, not to pipes back to us. That one choice is
+ * what lets a running turn SURVIVE a viewer restart: with pipes, the server dying
+ * breaks the child's stdout and the next write kills it (this killed real work —
+ * every redeploy murdered every running turn). A file descriptor outlives us, the
+ * child keeps its inherited copy, and as a bonus every turn leaves forensics —
+ * exit codes, API retry storms, the CLI's own "terminating" messages.
+ */
+function openTurnLog(id: string, tag: string, command: string): number {
+  const dir = path.join(DATA_DIR, 'logs');
+  fs.mkdirSync(dir, { recursive: true });
+  const fd = fs.openSync(path.join(dir, `${id}.log`), 'a');
+  fs.writeSync(fd, `\n──── ${new Date().toISOString()} [${tag}] ${command}\n`);
+  return fd;
+}
+
+function trackChild(child: ChildProcess, id: string, tag: string, logFd: number): void {
+  // The child inherited its own copy of the log fd at spawn; ours can go.
+  try {
+    fs.closeSync(logFd);
+  } catch {
+    /* already closed */
+  }
   markActive(id);
   const set = liveChildren.get(id) ?? new Set<ChildProcess>();
   set.add(child);
@@ -171,14 +195,8 @@ function trackChild(child: ChildProcess, id: string, tag: string): void {
     set.delete(child);
     markInactive(id);
   };
-  child.stdout?.on('data', (d) => {
-    const s = d.toString();
-    if (s.includes('"subtype":"thinking_tokens"')) return; // noisy per-100-token deltas
-    process.stdout.write(`[${tag} ${id.slice(0, 8)}] ${s}`);
-  });
-  child.stderr?.on('data', (d) => process.stderr.write(`[${tag} ${id.slice(0, 8)}!] ${d}`));
   child.on('exit', (code) => {
-    console.log(`[${tag}] session ${id} turn exited with ${code}`);
+    console.log(`[${tag}] session ${id} turn exited with ${code} (log: ${path.join(DATA_DIR, 'logs', `${id}.log`)})`);
     finish();
   });
   child.on('error', (err) => {
@@ -257,9 +275,11 @@ export function launchSession(req: LaunchRequest): LaunchResult {
 
   // shell:true so the Windows `claude.cmd` shim resolves; the (safe) flag args are
   // pre-quoted. The prompt is written to stdin, bypassing the shell entirely.
-  const child = spawn(command, { cwd, shell: true, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: spawnEnv() });
+  // stdout/stderr go to the session's log FILE so the turn survives a viewer restart.
+  const logFd = openTurnLog(id, 'launch', command);
+  const child = spawn(command, { cwd, shell: true, windowsHide: true, stdio: ['pipe', logFd, logFd], env: spawnEnv() });
   feedInput(child, req.prompt, images);
-  trackChild(child, id, 'launch');
+  trackChild(child, id, 'launch', logFd);
   pendingPaths.set(id, filePath); // let the stream route tail it before the file exists
 
   return { id, cwd, projectDir, filePath, command, spawned: true };
@@ -310,9 +330,10 @@ export function resumeSession(id: string, req: ResumeRequest): ResumeResult {
 
   if (hasPeers) writeMcpConfig(id);
 
-  const child = spawn(command, { cwd: req.cwd, shell: true, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: spawnEnv() });
+  const logFd = openTurnLog(id, 'resume', command);
+  const child = spawn(command, { cwd: req.cwd, shell: true, windowsHide: true, stdio: ['pipe', logFd, logFd], env: spawnEnv() });
   feedInput(child, req.prompt, images);
-  trackChild(child, id, 'resume');
+  trackChild(child, id, 'resume', logFd);
 
   return { id, command, spawned: true };
 }

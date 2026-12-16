@@ -17,6 +17,7 @@ export interface NormEvent {
   model?: string;
   text?: string;
   injected?: boolean;
+  apiError?: boolean; // assistant_text that is a synthetic API-error notice
   tool?: string;
   target?: string;
   targetKind?: string;
@@ -94,6 +95,13 @@ export interface QueuedTurn {
   images: number;
 }
 
+/** One end of a fork link: the other session + the prompt the cut was made at. */
+export interface ForkRef {
+  id: string;
+  promptExcerpt: string;
+  ts: string;
+}
+
 export interface SessionSummary {
   id: string;
   projectDir: string;
@@ -108,6 +116,12 @@ export interface SessionSummary {
   effort: string | null;
   /** Sub-agents dispatched from this session, and whether each one actually landed. */
   agents: AgentInfo[];
+  /** Why the session stopped, when its last word was a turn-killing API error. */
+  lastError: { text: string; ts: string | null } | null;
+  /** Set when this session was forked off another one (git-style lineage). */
+  forkedFrom?: ForkRef | null;
+  /** Sessions forked off this one. */
+  forks?: ForkRef[];
   createdAt: string | null;
   updatedAt: string | null;
   mtimeMs: number;
@@ -120,6 +134,8 @@ export interface SessionSummary {
 export interface FullSession extends SessionSummary {
   events: NormEvent[];
   filesTouched: FileTouch[];
+  /** Set on live (SSE) snapshots when `events` is only the tail of a huge session. */
+  eventsTotal?: number;
 }
 
 export interface ProjectInfo {
@@ -198,3 +214,17 @@ export type Focus =
   | { type: 'prompts'; label: string }
   | { type: 'errors'; label: string }
   | { type: 'tool'; tool: string; label: string };
+
+/** Code-review state for a session (stored server-side under DATA_DIR/reviews). */
+export type Verdict = 'approved' | 'needs-work' | 'question';
+
+export interface FileReview {
+  verdict: Verdict | null;
+  note: string;
+  updatedAt: string;
+}
+
+export interface SessionReview {
+  files: Record<string, FileReview>;
+  updatedAt: string | null;
+}

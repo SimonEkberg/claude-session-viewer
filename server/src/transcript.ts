@@ -127,6 +127,9 @@ export interface SessionSummary {
   effort: string | null;
   /** Sub-agents dispatched from this session, and whether each one actually landed. */
   agents: AgentInfo[];
+  /** Set when the session's last word was a turn-killing API error (limit hit,
+   *  auth expiry, …): why it stopped, so the UI never shows a silent halt. */
+  lastError: { text: string; ts: string | null } | null;
   createdAt: string | null;
   updatedAt: string | null;
   mtimeMs: number;
@@ -139,6 +142,11 @@ export interface SessionSummary {
 export interface FullSession extends SessionSummary {
   events: NormEvent[];
   filesTouched: FileTouch[];
+  /**
+   * Set on live (SSE) snapshots when `events` is only the tail of a huge session:
+   * the true total, so the UI can say "showing the latest N of M".
+   */
+  eventsTotal?: number;
 }
 
 const RESULT_PREVIEW_MAX = 4000;
@@ -237,37 +245,53 @@ function resultText(content: any): string {
   return JSON.stringify(content);
 }
 
-export function parseSession(filePath: string): FullSession {
-  const raw = fs.readFileSync(filePath, 'utf8');
-  const stat = fs.statSync(filePath);
-  const lines = raw.split(/\r?\n/);
+/**
+ * Resumable transcript parser.
+ *
+ * A live turn appends to the transcript many times per second, and the old
+ * whole-file parse cost ~300 ms on a 70 MB session — per SSE tick, on the event
+ * loop. Appends are the ONLY way these files grow, so the parser keeps its
+ * accumulator state and a byte offset, and each parse() consumes just the new
+ * bytes. A file that shrank or was replaced resets to a full parse.
+ *
+ * Torn tails: bytes after the last newline are held (as bytes, so a UTF-8
+ * character split across reads never gets decoded in half) and consumed once the
+ * line completes — except a tail that already parses as complete JSON, which is a
+ * finished final line without a trailing newline and is consumed immediately,
+ * matching what the whole-file parse always did.
+ */
+export class TranscriptParser {
+  readonly filePath: string;
 
-  const events: NormEvent[] = [];
-  let title = '';
-  let cwd: string | null = null;
-  let gitBranch: string | null = null;
-  let version: string | null = null;
-  let model: string | null = null;
-  let effort: string | null = null;
+  private offset = 0; // absolute file position consumed so far
+  private carry: Buffer | null = null; // bytes after the last newline
+
+  private events: NormEvent[] = [];
+  private title = '';
+  private cwd: string | null = null;
+  private gitBranch: string | null = null;
+  private version: string | null = null;
+  private model: string | null = null;
+  private effort: string | null = null;
   // Agent dispatches, keyed both ways: by the tool_use that started them (to attach
   // the launch result) and by agentId (to attach the completion notification).
-  const agentsByToolUse = new Map<string, AgentInfo>();
-  const agentsById = new Map<string, AgentInfo>();
-  let createdAt: string | null = null;
-  let updatedAt: string | null = null;
+  private agentsByToolUse = new Map<string, AgentInfo>();
+  private agentsById = new Map<string, AgentInfo>();
+  private createdAt: string | null = null;
+  private updatedAt: string | null = null;
 
-  const byTool: Record<string, number> = {};
-  let toolCalls = 0;
-  let errors = 0;
-  let prompts = 0;
-  let assistantText = 0;
-  let reasoning = 0;
-  let reasoningRedacted = 0;
-  const files: Record<string, { path: string; ops: Set<string>; count: number }> = {};
+  private byTool: Record<string, number> = {};
+  private toolCalls = 0;
+  private errors = 0;
+  private prompts = 0;
+  private assistantText = 0;
+  private reasoning = 0;
+  private reasoningRedacted = 0;
+  private files: Record<string, { path: string; ops: Set<string>; count: number }> = {};
 
-  let seq = 0;
+  private seq = 0;
 
-  const usage: SessionUsage = {
+  private usage: SessionUsage = {
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
@@ -278,31 +302,83 @@ export function parseSession(filePath: string): FullSession {
     hasEstimated: false,
     byModel: {},
   };
-  let lastCtxTokens = 0; // current context size = last assistant turn's prompt
-  let lastModel: string | null = null;
+  private lastCtxTokens = 0; // current context size = last assistant turn's prompt
+  private lastModel: string | null = null;
   // One assistant API message spans several JSONL lines (one per content block),
   // and every one of those lines repeats the SAME usage object. Bill each
   // message.id only once so tokens/cost aren't multiplied by the block count.
-  const seenUsageIds = new Set<string>();
+  private seenUsageIds = new Set<string>();
+  // The newest turn-killing API error (limit hit, auth expiry, …) and whether the
+  // session's last word was that error — i.e. the turn DIED on it.
+  private lastError: { text: string; ts: string | null } | null = null;
+  private lastAssistantWasError = false;
 
-  for (const line of lines) {
-    if (!line.trim()) continue;
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
+
+  private reset(): void {
+    const fresh = new TranscriptParser(this.filePath) as any;
+    for (const k of Object.keys(fresh)) if (k !== 'filePath') (this as any)[k] = fresh[k];
+  }
+
+  /** Consume whatever the file gained since the last call; return the session. */
+  parse(): FullSession {
+    const stat = fs.statSync(this.filePath);
+    if (stat.size < this.offset) this.reset(); // truncated or replaced — start over
+    if (stat.size > this.offset) {
+      const len = stat.size - this.offset;
+      const buf = Buffer.alloc(len);
+      const fd = fs.openSync(this.filePath, 'r');
+      try {
+        fs.readSync(fd, buf, 0, len, this.offset);
+      } finally {
+        fs.closeSync(fd);
+      }
+      this.offset = stat.size;
+      const chunk = this.carry ? Buffer.concat([this.carry, buf]) : buf;
+      const lastNL = chunk.lastIndexOf(0x0a);
+      if (lastNL === -1) {
+        this.carry = chunk;
+      } else {
+        this.carry = lastNL + 1 < chunk.length ? chunk.subarray(lastNL + 1) : null;
+        for (const line of chunk.subarray(0, lastNL + 1).toString('utf8').split(/\r?\n/)) {
+          if (line.trim()) this.ingestLine(line);
+        }
+      }
+      // A finished final line that simply lacks its newline yet: consume it now so
+      // a transcript that ends without a trailing \n still parses completely.
+      if (this.carry) {
+        const tail = this.carry.toString('utf8');
+        try {
+          JSON.parse(tail);
+          this.ingestLine(tail);
+          this.carry = null;
+        } catch {
+          /* genuinely torn — wait for the rest */
+        }
+      }
+    }
+    return this.finalize(stat);
+  }
+
+  private ingestLine(line: string): void {
     let o: any;
     try {
       o = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
 
     const ts: string | null = o.timestamp || null;
     if (ts) {
-      if (!createdAt) createdAt = ts;
-      updatedAt = ts;
+      if (!this.createdAt) this.createdAt = ts;
+      this.updatedAt = ts;
     }
-    if (o.cwd && !cwd) cwd = o.cwd;
-    if (o.gitBranch != null && gitBranch == null) gitBranch = o.gitBranch;
-    if (o.version && !version) version = o.version;
-    if (o.type === 'ai-title' && o.aiTitle) title = o.aiTitle;
+    if (o.cwd && !this.cwd) this.cwd = o.cwd;
+    if (o.gitBranch != null && this.gitBranch == null) this.gitBranch = o.gitBranch;
+    if (o.version && !this.version) this.version = o.version;
+    if (o.type === 'ai-title' && o.aiTitle) this.title = o.aiTitle;
 
     const msg = o.message;
     // Model + effort describe what the session runs NOW, so the newest turn wins:
@@ -311,8 +387,8 @@ export function parseSession(filePath: string): FullSession {
     // different model/effort than the session itself, so they don't count; neither do
     // synthetic API-error lines (model "<synthetic>", no effort).
     if (o.type === 'assistant' && !o.isSidechain && !o.isApiErrorMessage) {
-      if (msg?.model && msg.model !== '<synthetic>') model = msg.model;
-      if (typeof o.effort === 'string' && o.effort) effort = o.effort;
+      if (msg?.model && msg.model !== '<synthetic>') this.model = msg.model;
+      if (typeof o.effort === 'string' && o.effort) this.effort = o.effort;
     }
 
     if (o.type === 'assistant' && msg) {
@@ -324,10 +400,11 @@ export function parseSession(filePath: string): FullSession {
         !!msg.usage &&
         msg.model !== '<synthetic>' &&
         !o.isApiErrorMessage &&
-        (!usageId || !seenUsageIds.has(usageId));
+        (!usageId || !this.seenUsageIds.has(usageId));
       if (countable) {
-        if (usageId) seenUsageIds.add(usageId);
+        if (usageId) this.seenUsageIds.add(usageId);
         const d = priceUsage(msg.model, msg.usage as RawUsage);
+        const usage = this.usage;
         usage.inputTokens += d.inputTokens;
         usage.outputTokens += d.outputTokens;
         usage.cacheReadTokens += d.cacheReadTokens;
@@ -340,12 +417,12 @@ export function parseSession(filePath: string): FullSession {
         // turn), NOT the summed-across-iterations delta `d` used for cost — otherwise
         // a fallback turn's context could exceed the window.
         const cu = msg.usage as RawUsage;
-        lastCtxTokens =
+        this.lastCtxTokens =
           (cu.input_tokens || 0) +
           (cu.cache_read_input_tokens || 0) +
           (cu.cache_creation?.ephemeral_5m_input_tokens ?? cu.cache_creation_input_tokens ?? 0) +
           (cu.cache_creation?.ephemeral_1h_input_tokens ?? 0);
-        lastModel = msg.model || lastModel;
+        this.lastModel = msg.model || this.lastModel;
         const mkey = msg.model || 'unknown';
         const tokens = d.inputTokens + d.outputTokens + d.cacheReadTokens + d.cacheWrite5mTokens + d.cacheWrite1hTokens;
         const bm = (usage.byModel[mkey] ||= { tokens: 0, costUsd: 0 });
@@ -360,11 +437,12 @@ export function parseSession(filePath: string): FullSession {
           const t = (b.thinking || '').trim();
           if (!t) {
             // block exists but carries only an encrypted signature — reasoning is redacted
-            if (b.signature) reasoningRedacted++;
+            if (b.signature) this.reasoningRedacted++;
             continue;
           }
-          events.push(base('reasoning', o, ts, seq++, { text: t, model: msg.model }));
-          reasoning++;
+          this.events.push(base('reasoning', o, ts, this.seq++, { text: t, model: msg.model }));
+          this.reasoning++;
+          this.lastAssistantWasError = false;
         } else if (b.type === 'text') {
           const t = (b.text || '').trim();
           if (!t) continue;
@@ -372,22 +450,31 @@ export function parseSession(filePath: string): FullSession {
           // its message as ordinary text — mark it so the UI can flag it and it
           // counts as an error, not as model prose.
           const apiError = o.isApiErrorMessage === true;
-          events.push(base('assistant_text', o, ts, seq++, { text: t, model: msg.model, apiError }));
-          if (apiError) errors++;
-          else assistantText++;
+          this.events.push(base('assistant_text', o, ts, this.seq++, { text: t, model: msg.model, apiError }));
+          if (apiError) {
+            this.errors++;
+            // Remember what killed the turn (limit hit, auth expiry, …) so the UI can
+            // say WHY a session stopped instead of leaving a silent halt.
+            this.lastError = { text: t.slice(0, 200), ts };
+            this.lastAssistantWasError = true;
+          } else {
+            this.assistantText++;
+            this.lastAssistantWasError = false;
+          }
         } else if (b.type === 'fallback') {
           // Mid-session capacity fallback to another model — surface it so later
           // turns on a different model aren't unexplained.
-          events.push(
-            base('assistant_text', o, ts, seq++, {
+          this.events.push(
+            base('assistant_text', o, ts, this.seq++, {
               text: `[model fallback: ${b.from?.model ?? '?'} → ${b.to?.model ?? '?'}]`,
               model: msg.model,
             }),
           );
         } else if (b.type === 'tool_use') {
           const { target, targetKind } = summarizeTool(b.name, b.input);
+          this.lastAssistantWasError = false;
           if ((b.name === 'Agent' || b.name === 'Task') && b.id) {
-            agentsByToolUse.set(b.id, {
+            this.agentsByToolUse.set(b.id, {
               agentId: null,
               toolUseId: b.id,
               description: String(b.input?.description || b.input?.subagent_type || 'sub-agent'),
@@ -401,8 +488,8 @@ export function parseSession(filePath: string): FullSession {
               orphaned: false,
             });
           }
-          events.push(
-            base('tool_call', o, ts, seq++, {
+          this.events.push(
+            base('tool_call', o, ts, this.seq++, {
               tool: b.name,
               target,
               targetKind,
@@ -411,12 +498,12 @@ export function parseSession(filePath: string): FullSession {
               model: msg.model,
             }),
           );
-          toolCalls++;
-          byTool[b.name] = (byTool[b.name] || 0) + 1;
+          this.toolCalls++;
+          this.byTool[b.name] = (this.byTool[b.name] || 0) + 1;
           const p = b.input?.file_path || b.input?.notebook_path;
           if (p && ['Read', 'Edit', 'Write', 'NotebookEdit'].includes(b.name)) {
             const op = b.name === 'Read' ? 'read' : b.name === 'Write' ? 'write' : 'edit';
-            const f = (files[p] ||= { path: p, ops: new Set(), count: 0 });
+            const f = (this.files[p] ||= { path: p, ops: new Set(), count: 0 });
             f.ops.add(op);
             f.count++;
           }
@@ -432,7 +519,7 @@ export function parseSession(filePath: string): FullSession {
         for (const b of content) {
           if (b.type === 'tool_result') {
             const txt = resultText(b.content);
-            const agent = b.tool_use_id ? agentsByToolUse.get(b.tool_use_id) : undefined;
+            const agent = b.tool_use_id ? this.agentsByToolUse.get(b.tool_use_id) : undefined;
             if (agent) {
               // Both dispatch styles name the agent, so grab the id either way — it's
               // what later notifications are keyed on. A foreground run's result IS
@@ -440,115 +527,136 @@ export function parseSession(filePath: string): FullSession {
               const m = /agentId:\s*([A-Za-z0-9_-]+)/.exec(txt);
               if (m) {
                 agent.agentId = m[1];
-                agentsById.set(m[1], agent);
+                this.agentsById.set(m[1], agent);
               }
               if (!agent.background) {
                 agent.status = b.is_error ? 'failed' : 'completed';
                 agent.endedAt = ts;
               }
             }
-            events.push(
-              base('tool_result', o, ts, seq++, {
+            this.events.push(
+              base('tool_result', o, ts, this.seq++, {
                 forToolUseId: b.tool_use_id,
                 ok: !b.is_error,
                 preview: txt.slice(0, RESULT_PREVIEW_MAX),
                 bytes: txt.length,
               }),
             );
-            if (b.is_error) errors++;
+            if (b.is_error) this.errors++;
           } else if (b.type === 'text') {
             promptParts.push(b.text || '');
           } else if (b.type === 'image') {
             promptParts.push('[image]');
           }
         }
-        if (promptParts.length) pushPrompt(promptParts.join('\n'));
+        if (promptParts.length) this.pushPrompt(promptParts.join('\n'), o, ts);
       } else if (typeof content === 'string') {
-        pushPrompt(content);
+        this.pushPrompt(content, o, ts);
+      }
+    }
+  }
+
+  private pushPrompt(text: string, o: any, ts: string | null): void {
+    const t = (text || '').trim();
+    if (!t) return;
+    // <task-notification> closes the loop on background work. The same wrapper is
+    // used for background shell commands, so only ids we dispatched as agents count.
+    if (t.includes('<task-notification>')) {
+      const nid = /<task-id>\s*([^<\s]+)\s*<\/task-id>/.exec(t)?.[1];
+      const st = /<status>\s*([a-z_]+)\s*<\/status>/.exec(t)?.[1];
+      const ag = nid ? this.agentsById.get(nid) : undefined;
+      if (ag && (st === 'completed' || st === 'failed' || st === 'stopped' || st === 'killed')) {
+        ag.status = st;
+        ag.endedAt = ts;
+        ag.orphaned = st === 'stopped' || st === 'killed';
+      }
+    }
+    // Injected = generated by the Claude Code harness, not typed by the human.
+    // isMeta is Claude Code's own synthetic flag; isCompactSummary /
+    // isVisibleInTranscriptOnly mark the post-compaction continuation summary
+    // (which must not become the session title); the prefix list catches wrapper
+    // tags on lines that carry no flag.
+    const injected =
+      o.isMeta === true ||
+      o.isCompactSummary === true ||
+      o.isVisibleInTranscriptOnly === true ||
+      INJECTED_PREFIXES.some((p) => t.startsWith(p));
+    this.events.push(base('user_prompt', o, ts, this.seq++, { text: t, injected }));
+    if (!injected) this.prompts++;
+  }
+
+  private finalize(stat: fs.Stats): FullSession {
+    const id = path.basename(this.filePath).replace(/\.jsonl$/, '');
+    // The fallback title must stay a fallback: computed per parse, never stored, so
+    // a real ai-title (or the first prompt arriving later) always wins.
+    let title = this.title;
+    if (!title) {
+      const firstPrompt = this.events.find((e) => e.kind === 'user_prompt' && !e.injected);
+      title = firstPrompt?.text?.slice(0, 80) || id.slice(0, 8);
+    }
+
+    // Background agents with no notification either finished in-process (a completion
+    // notice is only written when a LATER process finds one missing) or were killed
+    // with the process. Their own transcript settles it — and settles it immediately,
+    // instead of waiting for the session to be resumed.
+    for (const a of this.agentsByToolUse.values()) {
+      if (!a.background || a.status !== 'running' || !a.agentId) continue;
+      const o = agentOutcome(this.filePath, a.agentId);
+      if (o.outcome === 'completed') {
+        a.status = 'completed';
+        if (!a.endedAt && o.lastWriteMs) a.endedAt = new Date(o.lastWriteMs).toISOString();
+      } else if (o.outcome === 'incomplete' && o.stale) {
+        a.status = 'stopped';
+        a.orphaned = true;
+        if (!a.endedAt && o.lastWriteMs) a.endedAt = new Date(o.lastWriteMs).toISOString();
       }
     }
 
-    function pushPrompt(text: string) {
-      const t = (text || '').trim();
-      if (!t) return;
-      // <task-notification> closes the loop on background work. The same wrapper is
-      // used for background shell commands, so only ids we dispatched as agents count.
-      if (t.includes('<task-notification>')) {
-        const nid = /<task-id>\s*([^<\s]+)\s*<\/task-id>/.exec(t)?.[1];
-        const st = /<status>\s*([a-z_]+)\s*<\/status>/.exec(t)?.[1];
-        const ag = nid ? agentsById.get(nid) : undefined;
-        if (ag && (st === 'completed' || st === 'failed' || st === 'stopped' || st === 'killed')) {
-          ag.status = st;
-          ag.endedAt = ts;
-          ag.orphaned = st === 'stopped' || st === 'killed';
-        }
-      }
-      // Injected = generated by the Claude Code harness, not typed by the human.
-      // isMeta is Claude Code's own synthetic flag; isCompactSummary /
-      // isVisibleInTranscriptOnly mark the post-compaction continuation summary
-      // (which must not become the session title); the prefix list catches wrapper
-      // tags on lines that carry no flag.
-      const injected =
-        o.isMeta === true ||
-        o.isCompactSummary === true ||
-        o.isVisibleInTranscriptOnly === true ||
-        INJECTED_PREFIXES.some((p) => t.startsWith(p));
-      events.push(base('user_prompt', o, ts, seq++, { text: t, injected }));
-      if (!injected) prompts++;
-    }
+    this.usage.totalTokens =
+      this.usage.inputTokens + this.usage.outputTokens + this.usage.cacheReadTokens + this.usage.cacheWriteTokens;
+
+    const filesTouched: FileTouch[] = Object.values(this.files)
+      .map((f) => ({ path: f.path, ops: [...f.ops], count: f.count }))
+      .sort((a, b) => b.count - a.count);
+
+    return {
+      id,
+      filePath: this.filePath,
+      projectDir: path.basename(path.dirname(this.filePath)),
+      title,
+      cwd: this.cwd,
+      gitBranch: this.gitBranch,
+      version: this.version,
+      model: this.model,
+      effort: this.effort,
+      agents: [...this.agentsByToolUse.values()],
+      lastError: this.lastAssistantWasError ? this.lastError : null,
+      createdAt: this.createdAt,
+      updatedAt: this.updatedAt,
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+      counts: {
+        prompts: this.prompts,
+        assistantText: this.assistantText,
+        reasoning: this.reasoning,
+        reasoningRedacted: this.reasoningRedacted,
+        toolCalls: this.toolCalls,
+        errors: this.errors,
+        byTool: this.byTool,
+      },
+      usage: this.usage,
+      context: computeContext(this.lastCtxTokens, this.lastModel || this.model),
+      events: this.events,
+      filesTouched,
+    };
   }
+}
 
-  const id = path.basename(filePath).replace(/\.jsonl$/, '');
-  if (!title) {
-    const firstPrompt = events.find((e) => e.kind === 'user_prompt' && !e.injected);
-    title = firstPrompt?.text?.slice(0, 80) || id.slice(0, 8);
-  }
-
-  // Background agents with no notification either finished in-process (a completion
-  // notice is only written when a LATER process finds one missing) or were killed
-  // with the process. Their own transcript settles it — and settles it immediately,
-  // instead of waiting for the session to be resumed.
-  for (const a of agentsByToolUse.values()) {
-    if (!a.background || a.status !== 'running' || !a.agentId) continue;
-    const o = agentOutcome(filePath, a.agentId);
-    if (o.outcome === 'completed') {
-      a.status = 'completed';
-      if (!a.endedAt && o.lastWriteMs) a.endedAt = new Date(o.lastWriteMs).toISOString();
-    } else if (o.outcome === 'incomplete' && o.stale) {
-      a.status = 'stopped';
-      a.orphaned = true;
-      if (!a.endedAt && o.lastWriteMs) a.endedAt = new Date(o.lastWriteMs).toISOString();
-    }
-  }
-
-  usage.totalTokens =
-    usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-
-  const filesTouched: FileTouch[] = Object.values(files)
-    .map((f) => ({ path: f.path, ops: [...f.ops], count: f.count }))
-    .sort((a, b) => b.count - a.count);
-
-  return {
-    id,
-    filePath,
-    projectDir: path.basename(path.dirname(filePath)),
-    title,
-    cwd,
-    gitBranch,
-    version,
-    model,
-    effort,
-    agents: [...agentsByToolUse.values()],
-    createdAt,
-    updatedAt,
-    mtimeMs: stat.mtimeMs,
-    sizeBytes: stat.size,
-    counts: { prompts, assistantText, reasoning, reasoningRedacted, toolCalls, errors, byTool },
-    usage,
-    context: computeContext(lastCtxTokens, lastModel || model),
-    events,
-    filesTouched,
-  };
+/** One-shot full parse (fresh state every call). Live tails should hold a
+ *  TranscriptParser instead and call parse() per change — it reads only the
+ *  appended bytes. */
+export function parseSession(filePath: string): FullSession {
+  return new TranscriptParser(filePath).parse();
 }
 
 /** Cheap summary (drops the events array) for the session list. */

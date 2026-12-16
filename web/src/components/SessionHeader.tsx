@@ -24,7 +24,7 @@ function sameFocus(a: Focus | null, b: Focus): boolean {
   return true; // 'prompts' | 'errors' have no extra discriminator
 }
 
-type Tab = 'timeline' | 'files' | 'review';
+type Tab = 'timeline' | 'files' | 'changes' | 'review';
 
 export function SessionHeader({
   session,
@@ -36,6 +36,8 @@ export function SessionHeader({
   onTab,
   focus,
   onInspect,
+  titleFor,
+  onOpen,
 }: {
   session: FullSession;
   live: boolean;
@@ -46,6 +48,10 @@ export function SessionHeader({
   onTab: (t: Tab) => void;
   focus: Focus | null;
   onInspect: (f: Focus | null) => void;
+  /** Title lookup for the lineage chips (falls back to a short id). */
+  titleFor?: (id: string) => string;
+  /** Open another session (the other end of a fork link). */
+  onOpen?: (id: string) => void;
 }) {
   const c = session.counts;
   const u = session.usage;
@@ -120,7 +126,49 @@ export function SessionHeader({
         </div>
       </div>
 
+      {/* The session's last word was a turn-killing API error (limit hit, auth
+          expiry…): say WHY it stopped, instead of a silent halt the user has to
+          discover by scrolling. Sending a new turn clears it naturally. */}
+      {session.lastError && (
+        <div className="turn-died">
+          <span className="td-icon">⛔</span>
+          <b>Last turn died:</b>
+          <span className="td-text" title={session.lastError.text}>
+            {session.lastError.text}
+          </span>
+          {session.lastError.ts && (
+            <span className="td-when">{new Date(session.lastError.ts).toLocaleString()}</span>
+          )}
+        </div>
+      )}
+
       <OrphanedAgents session={session} />
+
+      {/* Fork lineage — kept outside the collapsible rows so a forked session is
+          never mistaken for an independent one. Chips open the other end. */}
+      {(session.forkedFrom || (session.forks?.length ?? 0) > 0) && (
+        <div className="lineage">
+          {session.forkedFrom && (
+            <button
+              className="lin-chip"
+              title={`This session was forked off another one, keeping its context up to (not including) the prompt: "${session.forkedFrom.promptExcerpt}" — click to open the original.`}
+              onClick={() => onOpen?.(session.forkedFrom!.id)}
+            >
+              ⑂ forked from <b>{titleFor ? titleFor(session.forkedFrom.id) : session.forkedFrom.id.slice(0, 8)}</b>
+            </button>
+          )}
+          {(session.forks ?? []).map((f) => (
+            <button
+              key={f.id}
+              className="lin-chip"
+              title={`Forked ${new Date(f.ts).toLocaleString()}, cutting before the prompt: "${f.promptExcerpt}" — click to open the fork.`}
+              onClick={() => onOpen?.(f.id)}
+            >
+              ⑂ fork: <b>{titleFor ? titleFor(f.id) : f.id.slice(0, 8)}</b>
+            </button>
+          ))}
+        </div>
+      )}
 
       {!collapsed && (
         <>
@@ -185,9 +233,9 @@ export function SessionHeader({
       )}
 
       <nav className="tabs">
-        {(['timeline', 'files', 'review'] as const).map((t) => (
+        {(['timeline', 'files', 'changes', 'review'] as const).map((t) => (
           <button key={t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => onTab(t)}>
-            {t === 'timeline' ? 'Decision map' : t === 'files' ? `Files (${session.filesTouched.length})` : 'Review export'}
+            {t === 'timeline' ? 'Decision map' : t === 'files' ? `Files (${session.filesTouched.length})` : t === 'changes' ? 'Changeset' : 'Review export'}
           </button>
         ))}
       </nav>

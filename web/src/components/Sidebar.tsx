@@ -160,6 +160,19 @@ export function Sidebar({
                   <span className="dotsep">·</span>
                   <span>{s.counts.toolCalls} tools</span>
                   {s.counts.errors > 0 && <span className="err">· {s.counts.errors} err</span>}
+                  {s.forkedFrom && (
+                    <span
+                      className="si-fork"
+                      title={`Forked off another session before the prompt: "${s.forkedFrom.promptExcerpt}"`}
+                    >
+                      ⑂ fork
+                    </span>
+                  )}
+                  {(s.forks?.length ?? 0) > 0 && (
+                    <span className="si-fork" title={`${s.forks!.length} session(s) forked off this one`}>
+                      ⑂ {s.forks!.length}
+                    </span>
+                  )}
                   {(s.agents || []).some((a) => a.orphaned) && (
                     <span
                       className="si-orphan"

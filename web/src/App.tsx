@@ -6,11 +6,12 @@ import { MODELS, mergeModelOptions, type ModelChoice } from './constants';
 import { SessionHeader, FilesPanel } from './components/SessionHeader';
 import { Timeline } from './components/Timeline';
 import { WorkingLocation } from './components/WorkingLocation';
+import { Changeset } from './components/Changeset';
 import { ReviewPanel } from './components/ReviewPanel';
 import { NewSessionDialog } from './components/NewSessionDialog';
 import { FollowUpBar } from './components/FollowUpBar';
 
-type Tab = 'timeline' | 'files' | 'review';
+type Tab = 'timeline' | 'files' | 'changes' | 'review';
 
 export function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -115,6 +116,41 @@ export function App() {
   // missing tool_result (tailPending) and the kill itself triggers a snapshot
   // (pulse). Suppress both until a real process signal re-lights things.
   const [stopSuppress, setStopSuppress] = useState(false);
+  // Changeset → decision map navigation: jump to the event where a change happened.
+  const [jumpTo, setJumpTo] = useState<{ seq: number; n: number } | null>(null);
+  const onJump = useCallback((seq: number) => {
+    setTab('timeline');
+    setJumpTo((j) => ({ seq, n: (j?.n ?? 0) + 1 }));
+  }, []);
+  // Changeset → composer: review findings / teach-me prompts land as the next turn.
+  const [inject, setInject] = useState<{ text: string; n: number } | null>(null);
+  const onInject = useCallback((text: string) => {
+    setInject((i) => ({ text, n: (i?.n ?? 0) + 1 }));
+  }, []);
+  // Rewind/fork from a prompt row in the decision map. Fork opens the new linked
+  // session; rewind refetches the (now shorter) session when we're not live-tailing.
+  const onBranch = useCallback(
+    async (action: 'fork' | 'trim', uuid: string) => {
+      if (!selectedId) return;
+      try {
+        if (action === 'fork') {
+          const r = await api.fork(selectedId, uuid);
+          await refreshList();
+          await openSession(r.id);
+        } else {
+          await api.trim(selectedId, uuid);
+          const s = await api.session(selectedId);
+          if (selectedIdRef.current === selectedId) setSession(s);
+          refreshList();
+        }
+      } catch (e) {
+        alert(`Could not ${action === 'fork' ? 'fork' : 'rewind'} the session: ${e instanceof Error ? e.message : e}`);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedId],
+  );
+
   const onStopTurn = useCallback(async () => {
     if (!selectedId) return;
     try {
@@ -292,6 +328,10 @@ export function App() {
   // then the busiest project. Keeps new sessions out of home unless you pick it.
   const defaultCwd = lastCwd || session?.cwd || projects[0]?.cwdGuess || '';
 
+  // Titles for the lineage chips (⑂ forked from / forks), looked up from the list.
+  const titleById = useMemo(() => new Map(sessions.map((s) => [s.id, s.title])), [sessions]);
+  const titleFor = useCallback((id: string) => titleById.get(id) ?? `${id.slice(0, 8)}…`, [titleById]);
+
   return (
     <div className={`app mobile-${mobilePane} ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       <Sidebar
@@ -336,15 +376,24 @@ export function App() {
               onTab={setTab}
               focus={focus}
               onInspect={setFocus}
+              titleFor={titleFor}
+              onOpen={openSession}
             />
             {tab === 'timeline' && working && (
               <WorkingLocation session={session} onStop={live && serverActive ? onStopTurn : undefined} />
             )}
             <div className="content-area">
               {tab === 'timeline' && (
-                <Timeline session={session} focus={focus} onClearFocus={() => setFocus(null)} />
+                <Timeline
+                  session={session}
+                  focus={focus}
+                  onClearFocus={() => setFocus(null)}
+                  jumpTo={jumpTo}
+                  onBranch={onBranch}
+                />
               )}
               {tab === 'files' && <FilesPanel session={session} canReveal={canReveal} />}
+              {tab === 'changes' && <Changeset session={session} onJump={onJump} onInject={onInject} />}
               {tab === 'review' && <ReviewPanel id={session.id} />}
             </div>
             <FollowUpBar
@@ -354,6 +403,7 @@ export function App() {
               active={live && serverActive}
               queuedHint={queuedCount}
               models={modelChoices}
+              inject={inject}
             />
           </>
         )}
