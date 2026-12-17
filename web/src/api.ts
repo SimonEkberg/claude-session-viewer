@@ -1,6 +1,7 @@
 import type {
   ChangesetEntry,
   FsListing,
+  ProviderInfo,
   FullSession,
   LaunchResult,
   NormEvent,
@@ -89,6 +90,7 @@ export const api = {
     permissionMode?: string;
     peers?: string[];
     images?: PromptImage[];
+    provider?: string;
     dryRun?: boolean;
   }): Promise<LaunchResult> => {
     const r = await fetch('/api/sessions', {
@@ -127,6 +129,8 @@ export const api = {
       effort?: string;
       permissionMode?: string;
       images?: PromptImage[];
+      /** Provider id; '' = explicitly Anthropic; omitted = session's current. */
+      provider?: string;
       dryRun?: boolean;
       /** Park the prompt instead of 409ing when a turn is already running. */
       queueIfBusy?: boolean;
@@ -139,6 +143,46 @@ export const api = {
     });
     if (!r.ok) throw new Error(await errText(r));
     return (await r.json()) as ResumeResult & { queued?: boolean; queuedAt?: string };
+  },
+  /** Model providers beyond Anthropic (tokens are write-only; never returned). */
+  providers: () => j<{ providers: ProviderInfo[] }>('/api/providers'),
+  addProvider: async (body: {
+    name: string;
+    baseUrl: string;
+    kind: string;
+    token?: string;
+    models?: string[];
+  }): Promise<ProviderInfo> => {
+    const r = await fetch('/api/providers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error(await errText(r));
+    return r.json();
+  },
+  updateProvider: async (
+    id: string,
+    body: { name?: string; baseUrl?: string; kind?: string; token?: string; models?: string[] },
+  ): Promise<ProviderInfo> => {
+    const r = await fetch(`/api/providers/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error(await errText(r));
+    return r.json();
+  },
+  deleteProvider: async (id: string): Promise<{ removed: boolean }> => {
+    const r = await fetch(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!r.ok) throw new Error(await errText(r));
+    return r.json();
+  },
+  /** Ask the provider which models it serves (Ollama tags / compat v1-models). */
+  discoverModels: async (id: string): Promise<{ models: string[] }> => {
+    const r = await fetch(`/api/providers/${encodeURIComponent(id)}/discover`, { method: 'POST' });
+    if (!r.ok) throw new Error(await errText(r));
+    return r.json();
   },
   /** Models the composer can offer: curated current lineup + locally observed. */
   models: () =>

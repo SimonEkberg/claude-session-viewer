@@ -530,3 +530,89 @@ describe('sonnet 5.5 cache read', () => {
     assert.equal(cacheReadMultFor('claude-sonnet-5-5'), 0.1);
   });
 });
+
+// ─────────────────────────────── providers ───────────────────────────────────────
+
+describe('providers', () => {
+  test('model-name validation allows vendor shapes, rejects shell metacharacters', async () => {
+    const { isValidProviderModel } = await import('../src/providers.js');
+    assert.equal(isValidProviderModel('llama3.3:70b'), true);     // ollama tag
+    assert.equal(isValidProviderModel('qwen3-coder:30b'), true);
+    assert.equal(isValidProviderModel('moonshotai/kimi-k2'), true); // router-style
+    assert.equal(isValidProviderModel('claude-opus-5-5'), true);
+    assert.equal(isValidProviderModel('bad model'), false);        // mellanslag
+    assert.equal(isValidProviderModel('x;rm -rf'), false);         // shell
+    assert.equal(isValidProviderModel('a"b'), false);
+    assert.equal(isValidProviderModel(''), false);
+  });
+
+  test('validateModelMode: claude-only for Anthropic, vendor names with a provider', async () => {
+    const { validateModelMode } = await import('../src/launch.js');
+    assert.doesNotThrow(() => validateModelMode('claude-opus-5-5', 'plan', 'high'));
+    assert.throws(() => validateModelMode('llama3.3:70b', 'plan', 'high'), /invalid model/);
+    assert.doesNotThrow(() => validateModelMode('llama3.3:70b', 'plan', 'high', true));
+    assert.throws(() => validateModelMode('x;rm', 'plan', 'high', true), /invalid model/);
+  });
+
+  test('discovery parsers read Ollama tags and Anthropic-style model lists', async () => {
+    const { parseOllamaTags, parseModelsList } = await import('../src/providers.js');
+    assert.deepEqual(
+      parseOllamaTags({ models: [{ name: 'qwen3-coder:30b' }, { name: 'gpt-oss:20b' }, { name: '' }] }),
+      ['qwen3-coder:30b', 'gpt-oss:20b'],
+    );
+    assert.deepEqual(parseOllamaTags({}), []);
+    assert.deepEqual(parseModelsList({ data: [{ id: 'kimi-k2-turbo' }, { id: 'kimi-latest' }] }), [
+      'kimi-k2-turbo',
+      'kimi-latest',
+    ]);
+    assert.deepEqual(parseModelsList({ data: 'nope' }), []);
+  });
+
+  test('store round-trip: add, mask token, update keeps token, session binding, remove', async (t) => {
+    const { addProvider, listProviders, updateProvider, removeProvider, providerAuth,
+            setSessionProvider, getSessionProvider } = await import('../src/providers.js');
+    t.after(() => {
+      // städa bort testposterna ur den riktiga DATA_DIR-filen
+      for (const p of listProviders()) if (p.name.startsWith('__test_')) removeProvider(p.id);
+      setSessionProvider('00000000-0000-4000-8000-0000000ptest', null);
+    });
+
+    const created = addProvider({
+      name: '__test_ollama',
+      baseUrl: 'http://127.0.0.1:11434/',
+      kind: 'ollama',
+      models: ['qwen3-coder:30b'],
+    });
+    assert.equal(created.baseUrl, 'http://127.0.0.1:11434'); // trailing slash strippad
+    assert.equal(created.hasToken, false);
+
+    const withKey = updateProvider(created.id, { token: 'sk-test-abcd1234' });
+    assert.equal(withKey.hasToken, true);
+    assert.equal(withKey.tokenHint, '…1234'); // aldrig hela nyckeln
+    assert.ok(!JSON.stringify(listProviders()).includes('sk-test-abcd1234'));
+
+    // uppdatering UTAN token-fält behåller nyckeln
+    const renamed = updateProvider(created.id, { name: '__test_ollama2' });
+    assert.equal(renamed.hasToken, true);
+    assert.equal(providerAuth(created.id)?.token, 'sk-test-abcd1234'); // internt: hela
+
+    setSessionProvider('00000000-0000-4000-8000-0000000ptest', created.id);
+    assert.equal(getSessionProvider('00000000-0000-4000-8000-0000000ptest'), created.id);
+
+    assert.equal(removeProvider(created.id), true);
+    // bindningen städas när providern tas bort
+    assert.equal(getSessionProvider('00000000-0000-4000-8000-0000000ptest'), null);
+    assert.equal(providerAuth(created.id), null);
+  });
+
+  test('bad inputs are rejected', async () => {
+    const { addProvider } = await import('../src/providers.js');
+    assert.throws(() => addProvider({ name: 'x', baseUrl: 'ftp://nej', kind: 'ollama' }), /http/);
+    assert.throws(() => addProvider({ name: '', baseUrl: 'http://x', kind: 'ollama' }), /name/);
+    assert.throws(() => addProvider({ name: 'x', baseUrl: 'http://x', kind: 'wat' }), /kind/);
+    assert.throws(
+      () => addProvider({ name: 'x', baseUrl: 'http://x', kind: 'ollama', models: ['ok', 'in valid'] }),
+      /invalid model/,
+    );
+  });
+});

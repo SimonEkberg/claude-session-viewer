@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
-import type { LaunchResult, PeerCandidate } from '../types';
+import type { LaunchResult, PeerCandidate, ProviderInfo } from '../types';
 import { DirectoryBrowser } from './DirectoryBrowser';
 import { PeerPicker } from './PeerPicker';
 import { EFFORTS, MODELS, PERMISSION_MODES, type ModelChoice } from '../constants';
@@ -16,6 +16,7 @@ export function NewSessionDialog({
   defaultCwd,
   home,
   models = MODELS,
+  providers = [],
   onCwdChosen,
   onClose,
   onLaunched,
@@ -23,6 +24,7 @@ export function NewSessionDialog({
   defaultCwd: string;
   home?: string; // the user's home dir, to warn when the cwd is just home
   models?: ModelChoice[]; // live list from /api/models; static fallback otherwise
+  providers?: ProviderInfo[]; // non-Anthropic providers (subscriptions + local runtimes)
   onCwdChosen?: (cwd: string) => void; // remember the launched cwd as the next default
   onClose: () => void;
   onLaunched: (id: string) => void;
@@ -31,6 +33,7 @@ export function NewSessionDialog({
   const [cwd, setCwd] = useState(defaultCwd);
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
+  const [provider, setProvider] = useState('');
   const [permissionMode, setPermissionMode] = useState('plan');
   const [dryRun, setDryRun] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -59,6 +62,16 @@ export function NewSessionDialog({
   // changes so we never show a command that differs from what would actually run.
   const clearPreview = () => setPreview(null);
 
+  // The provider decides which model list applies (same logic as the composer).
+  const activeProvider = provider ? providers.find((p) => p.id === provider) : undefined;
+  const modelChoices = useMemo<ModelChoice[]>(
+    () =>
+      activeProvider
+        ? [{ v: '', label: 'Provider default' }, ...activeProvider.models.map((m) => ({ v: m, label: m }))]
+        : models,
+    [activeProvider, models],
+  );
+
   const submit = async () => {
     setError('');
     setBusy(true);
@@ -69,6 +82,7 @@ export function NewSessionDialog({
         model: model || undefined,
         effort: effort || undefined,
         permissionMode,
+        provider: provider || undefined,
         peers: collab && peers.length ? peers : undefined,
         images: att.images.length ? att.payload() : undefined,
         dryRun,
@@ -76,6 +90,11 @@ export function NewSessionDialog({
       if (dryRun) {
         setPreview(res);
       } else {
+        // Seed the composer's per-session memory so the choices made HERE are what
+        // the session stays locked to until changed by hand.
+        if (model) localStorage.setItem(`csv.model.${res.id}`, model);
+        if (effort) localStorage.setItem(`csv.effort.${res.id}`, effort);
+        if (provider) localStorage.setItem(`csv.provider.${res.id}`, provider);
         onCwdChosen?.(cwd); // remember this dir as the next New Session default
         onLaunched(res.id);
       }
@@ -165,18 +184,47 @@ export function NewSessionDialog({
             : 'Claude runs here — it reads & writes files relative to this directory. Remembered as the default for your next session.'}
         </div>
 
+        {providers.length > 0 && (
+          <>
+            <label>Provider</label>
+            <select
+              value={provider}
+              onChange={(e) => {
+                const next = e.target.value;
+                setProvider(next);
+                const p = providers.find((x) => x.id === next);
+                setModel(next ? (p?.models[0] ?? '') : '');
+                clearPreview();
+              }}
+            >
+              <option value="">Anthropic (subscription)</option>
+              {providers.map((p) => (
+                <option key={p.id} value={p.id} title={p.baseUrl}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            {provider && (
+              <div className="muted effort-note">
+                ⇄ Turns go to <code>{activeProvider?.baseUrl}</code> — that endpoint receives the full
+                conversation (prompts, file contents, tool results).
+              </div>
+            )}
+          </>
+        )}
+
         <div className="row3">
           <div>
             <label>Model</label>
             <select
               value={model}
-              title={models.find((m) => m.v === model)?.hint}
+              title={modelChoices.find((m) => m.v === model)?.hint}
               onChange={(e) => {
                 setModel(e.target.value);
                 clearPreview();
               }}
             >
-              {models.map((m) => (
+              {modelChoices.map((m) => (
                 <option key={m.v} value={m.v} title={m.hint}>
                   {m.label}
                   {m.hint ? ' *' : ''}

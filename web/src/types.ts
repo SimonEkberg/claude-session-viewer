@@ -122,6 +122,8 @@ export interface SessionSummary {
   forkedFrom?: ForkRef | null;
   /** Sessions forked off this one. */
   forks?: ForkRef[];
+  /** Provider id the session last ran on (null/undefined = Anthropic subscription). */
+  provider?: string | null;
   createdAt: string | null;
   updatedAt: string | null;
   mtimeMs: number;
@@ -192,6 +194,17 @@ export interface UsageWindowsResponse {
 export interface PromptImage {
   media_type: string; // image/png | image/jpeg | image/gif | image/webp
   data: string; // base64, WITHOUT the "data:<type>;base64," prefix
+}
+
+/** A model provider beyond Anthropic (subscription vendor or local runtime). */
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  baseUrl: string;
+  kind: 'anthropic-compat' | 'ollama';
+  models: string[];
+  hasToken: boolean;
+  tokenHint: string | null;
 }
 
 /** A session that can be added to another session's read-only peer allowlist. */

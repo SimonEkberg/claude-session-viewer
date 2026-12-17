@@ -20,6 +20,8 @@ export interface QueuedTurn {
   effort?: string;
   permissionMode?: string;
   images?: PromptImage[];
+  /** Provider id; '' = explicitly Anthropic; undefined = session's current binding. */
+  provider?: string;
   queuedAt: string;
 }
 

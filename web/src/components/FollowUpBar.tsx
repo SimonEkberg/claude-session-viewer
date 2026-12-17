@@ -1,16 +1,23 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
-import type { FullSession, QueuedTurn } from '../types';
-import { EFFORTS, MODELS, PERMISSION_MODES, type ModelChoice } from '../constants';
+import type { FullSession, ProviderInfo, QueuedTurn } from '../types';
+import { EFFORTS, MODELS, PERMISSION_MODES, modelLabel, type ModelChoice } from '../constants';
 import { useAttachedImages, ImageStrip } from '../attachments';
 
-// Model, effort and the unsent draft are remembered PER SESSION (keyed by id) so a
-// choice — or a half-written prompt — in one session never bleeds into another.
-// Permission mode stays a global preference.
+// Model, effort, provider and the unsent draft are remembered PER SESSION (keyed by
+// id) so a choice — or a half-written prompt — in one session never bleeds into
+// another. Permission mode stays a global preference.
 const modelKey = (id: string) => `csv.model.${id}`;
 const effortKey = (id: string) => `csv.effort.${id}`;
+const providerKey = (id: string) => `csv.provider.${id}`;
 const draftKey = (id: string) => `csv.draft.${id}`;
 const LS_MODE = 'csv.permissionMode';
+
+// '' used to be written on mount even when the user never chose anything, so an
+// empty stored value means "unset", not "explicitly Session default". Unset falls
+// back to what the session actually runs — selections stay LOCKED to the session
+// until changed by hand, instead of reverting to "Session default" on every switch.
+const stored = (key: string): string | null => localStorage.getItem(key) || null;
 
 /**
  * Compose a follow-up prompt for the open session (resume).
@@ -29,6 +36,7 @@ export function FollowUpBar({
   active,
   queuedHint,
   models = MODELS,
+  providers = [],
   inject,
 }: {
   session: FullSession;
@@ -36,14 +44,18 @@ export function FollowUpBar({
   active?: boolean; // a turn is already running for this session
   queuedHint?: number; // queue size per the live activity feed — triggers a refresh
   models?: ModelChoice[]; // live list from /api/models; static fallback otherwise
+  providers?: ProviderInfo[]; // non-Anthropic providers (subscriptions + local runtimes)
   /** Text pushed into the composer from elsewhere (review findings, explain-this). */
   inject?: { text: string; n: number } | null;
 }) {
   const [prompt, setPrompt] = useState(() => localStorage.getItem(draftKey(session.id)) ?? '');
-  // Defaults to '' = "Session default" (keep whatever model this session runs). A
-  // per-session choice is remembered under this session's own key.
-  const [model, setModel] = useState(() => localStorage.getItem(modelKey(session.id)) ?? '');
-  const [effort, setEffort] = useState(() => localStorage.getItem(effortKey(session.id)) ?? '');
+  // Initial values LOCK to the session: your stored per-session choice first, then
+  // whatever the session actually runs (its newest turn), only then Session default.
+  const [model, setModel] = useState(() => stored(modelKey(session.id)) ?? session.model ?? '');
+  const [effort, setEffort] = useState(() => stored(effortKey(session.id)) ?? session.effort ?? '');
+  const [provider, setProvider] = useState(
+    () => stored(providerKey(session.id)) ?? session.provider ?? '',
+  );
   const [mode, setMode] = useState(() => localStorage.getItem(LS_MODE) ?? 'default');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -54,7 +66,37 @@ export function FollowUpBar({
 
   useEffect(() => localStorage.setItem(modelKey(session.id), model), [model, session.id]);
   useEffect(() => localStorage.setItem(effortKey(session.id), effort), [effort, session.id]);
+  useEffect(() => localStorage.setItem(providerKey(session.id), provider), [provider, session.id]);
   useEffect(() => localStorage.setItem(LS_MODE, mode), [mode]);
+
+  // The provider decides which model list applies. Anthropic ('') uses the live
+  // curated+observed list; a provider lists its own models. The CURRENT value is
+  // always kept selectable even if it's missing from the list (dated ids, a model
+  // removed from the provider) — never silently remap someone's choice.
+  const activeProvider = provider ? providers.find((p) => p.id === provider) : undefined;
+  const modelChoices = useMemo<ModelChoice[]>(() => {
+    const base: ModelChoice[] = activeProvider
+      ? [
+          { v: '', label: 'Provider default' },
+          ...activeProvider.models.map((m) => ({ v: m, label: m })),
+        ]
+      : models;
+    if (model && !base.some((c) => c.v === model)) {
+      return [...base, { v: model, label: `${modelLabel(model) || model} · current` }];
+    }
+    return base;
+  }, [activeProvider, models, model]);
+
+  const switchProvider = (next: string) => {
+    setProvider(next);
+    // The old model name rarely exists at the new provider — pick its first model
+    // (or Session default back on Anthropic) instead of sending a bogus id.
+    if (next === '') setModel(session.model ?? '');
+    else {
+      const p = providers.find((x) => x.id === next);
+      setModel(p?.models[0] ?? '');
+    }
+  };
   // Persist the draft as you type. Cleared only once the turn is actually accepted.
   useEffect(() => {
     if (prompt) localStorage.setItem(draftKey(session.id), prompt);
@@ -105,6 +147,7 @@ export function FollowUpBar({
         model: model || undefined,
         effort: effort || undefined,
         permissionMode: mode,
+        provider, // '' = explicitly Anthropic; an id = that provider
         images: att.images.length ? att.payload() : undefined,
         // Never bounce a follow-up just because the session is mid-turn — park it.
         queueIfBusy: true,
@@ -146,14 +189,34 @@ export function FollowUpBar({
         </div>
       )}
       <div className="followup-controls">
+        {providers.length > 0 && (
+          <label className="ctl">
+            <span className="ctl-k">
+              Provider{' '}
+              {provider && (
+                <span className="write-on" title={`Turns go to ${activeProvider?.baseUrl ?? provider} — that endpoint receives the full conversation.`}>
+                  ⇄ external
+                </span>
+              )}
+            </span>
+            <select value={provider} onChange={(e) => switchProvider(e.target.value)}>
+              <option value="">Anthropic</option>
+              {providers.map((p) => (
+                <option key={p.id} value={p.id} title={p.baseUrl}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="ctl">
           <span className="ctl-k">Model</span>
           <select
             value={model}
-            title={models.find((m) => m.v === model)?.hint}
+            title={modelChoices.find((m) => m.v === model)?.hint}
             onChange={(e) => setModel(e.target.value)}
           >
-            {models.map((m) => (
+            {modelChoices.map((m) => (
               <option key={m.v} value={m.v} title={m.hint}>
                 {m.label}
                 {m.hint ? ' *' : ''}
