@@ -13,6 +13,7 @@ export function Sidebar({
   onNew,
   onDelete,
   onArchive,
+  onProviders,
   onToggleCollapse,
   loading,
 }: {
@@ -25,6 +26,7 @@ export function Sidebar({
   onNew: () => void;
   onDelete: (id: string) => void;
   onArchive?: (id: string) => void;
+  onProviders?: () => void;
   onToggleCollapse?: () => void;
   loading: boolean;
 }) {
@@ -89,6 +91,11 @@ export function Sidebar({
         <button className="btn primary" onClick={onNew}>
           + New session
         </button>
+        {onProviders && (
+          <button className="providers-btn" onClick={onProviders} title="Model providers: subscriptions and local models beyond Anthropic">
+            ⚙ Model providers
+          </button>
+        )}
         {runningCount > 0 && (
           <div className="running-wrap" ref={runningRef}>
             <button

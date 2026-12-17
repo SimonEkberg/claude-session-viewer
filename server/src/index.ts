@@ -15,6 +15,14 @@ import { clearQueued, getQueued, queuedCount, setQueued, startQueueRunner } from
 import { modelOptions } from './models.js';
 import { getReview, setFileReview, type Verdict } from './reviews.js';
 import { allLinks, forkSession, lineageFor, removeForkLink, trimSession } from './branch.js';
+import {
+  addProvider,
+  discoverModels,
+  getSessionProvider,
+  listProviders,
+  removeProvider,
+  updateProvider,
+} from './providers.js';
 import { getPeers, setPeers } from './peers.js';
 import { listDir } from './fsbrowse.js';
 import { revealInFileManager } from './reveal.js';
@@ -75,11 +83,59 @@ app.get('/api/models', (_req, res) => {
   res.json(modelOptions());
 });
 
+// ── Model providers beyond Anthropic (subscription vendors + local runtimes) ────
+// Tokens are write-only: GET returns hasToken + a 4-char hint, never the value.
+app.get('/api/providers', (_req, res) => {
+  res.json({ providers: listProviders() });
+});
+
+app.post('/api/providers', (req, res) => {
+  try {
+    res.json(addProvider(req.body ?? {}));
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    res.status(code === 400 ? 400 : 500).json({ error: String(err instanceof Error ? err.message : err) });
+  }
+});
+
+app.put('/api/providers/:id', (req, res) => {
+  try {
+    res.json(updateProvider(req.params.id, req.body ?? {}));
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    res.status(code === 404 ? 404 : code === 400 ? 400 : 500).json({
+      error: String(err instanceof Error ? err.message : err),
+    });
+  }
+});
+
+app.delete('/api/providers/:id', (req, res) => {
+  res.json({ removed: removeProvider(req.params.id) });
+});
+
+// Ask the provider which models it serves (Ollama /api/tags, compat /v1/models).
+app.post('/api/providers/:id/discover', async (req, res) => {
+  try {
+    res.json({ models: await discoverModels(req.params.id) });
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    res.status(code === 404 ? 404 : code === 502 ? 502 : 500).json({
+      error: String(err instanceof Error ? err.message : err),
+    });
+  }
+});
+
 app.get('/api/sessions', (req, res) => {
   const project = typeof req.query.project === 'string' ? req.query.project : undefined;
   // One forks.json read for the whole list — lineage badges in the sidebar.
   const links = allLinks();
-  res.json({ sessions: listSessions(project).map((s) => ({ ...s, ...lineageFor(s.id, links) })) });
+  res.json({
+    sessions: listSessions(project).map((s) => ({
+      ...s,
+      ...lineageFor(s.id, links),
+      provider: getSessionProvider(s.id),
+    })),
+  });
 });
 
 // Full session, with the event list PAGINATED: by default only the newest
@@ -101,7 +157,13 @@ app.get('/api/sessions/:id', (req, res) => {
       events = session.events.slice(-HTTP_EVENT_CAP);
     }
   }
-  res.json({ ...session, events, eventsTotal: total, ...lineageFor(session.id) });
+  res.json({
+    ...session,
+    events,
+    eventsTotal: total,
+    ...lineageFor(session.id),
+    provider: getSessionProvider(session.id),
+  });
 });
 
 // The session's changes as one reviewable changeset, computed SERVER-side: the
@@ -200,7 +262,9 @@ app.get('/api/sessions/:id/stream', (req, res) => {
         SSE_EVENT_CAP > 0 && session.events.length > SSE_EVENT_CAP
           ? { ...session, events: session.events.slice(-SSE_EVENT_CAP), eventsTotal: session.events.length }
           : session;
-      res.write(`event: session\ndata: ${JSON.stringify({ ...payload, ...lineageFor(id) })}\n\n`);
+      res.write(
+        `event: session\ndata: ${JSON.stringify({ ...payload, ...lineageFor(id), provider: getSessionProvider(id) })}\n\n`,
+      );
     } catch (err) {
       // Named 'srv-error' so it doesn't collide with EventSource's built-in
       // connection 'error' event on the client.
@@ -301,7 +365,9 @@ app.post('/api/sessions/:id/prompt', (req, res) => {
     try {
       // Validate now, so a bad model/effort fails while you're looking at it rather
       // than silently at fire time, minutes later.
-      validateModelMode(req.body?.model, req.body?.permissionMode, req.body?.effort);
+      const prov = typeof req.body?.provider === 'string' ? req.body.provider : undefined;
+      const foreign = !!(prov !== undefined ? prov : getSessionProvider(id));
+      validateModelMode(req.body?.model, req.body?.permissionMode, req.body?.effort, foreign);
     } catch (err) {
       return res.status(400).json({ error: String(err instanceof Error ? err.message : err) });
     }
@@ -311,6 +377,7 @@ app.post('/api/sessions/:id/prompt', (req, res) => {
       model: req.body?.model,
       effort: req.body?.effort,
       permissionMode: req.body?.permissionMode,
+      provider: typeof req.body?.provider === 'string' ? req.body.provider : undefined,
       images,
     });
     return res.json({ id, queued: true, queuedAt: q.queuedAt, spawned: false });
@@ -323,6 +390,7 @@ app.post('/api/sessions/:id/prompt', (req, res) => {
       model: req.body?.model,
       effort: req.body?.effort,
       permissionMode: req.body?.permissionMode,
+      provider: typeof req.body?.provider === 'string' ? req.body.provider : undefined,
       images: req.body?.images,
       dryRun: req.body?.dryRun,
     });

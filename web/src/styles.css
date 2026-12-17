@@ -2476,3 +2476,52 @@ body {
   flex-direction: column;
   gap: 2px;
 }
+
+/* ── Model providers ─────────────────────────────────────────────────────── */
+.providers-btn {
+  background: none;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 5px 10px;
+  margin-top: 6px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.providers-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.prov-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin: 6px 0;
+}
+.prov-main {
+  flex: 1;
+  min-width: 0;
+}
+.prov-url {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prov-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.prov-form label {
+  display: block;
+  margin-top: 8px;
+}
+.prov-form input,
+.prov-form select,
+.prov-form textarea {
+  width: 100%;
+}

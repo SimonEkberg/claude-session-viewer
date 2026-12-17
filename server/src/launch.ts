@@ -11,12 +11,42 @@ import { BG_WAIT_CEILING_MS, CLAUDE_BIN, SESSIONS_ROOT, DATA_DIR, projectSlug } 
  * raises the CLI's 10-minute grace for background agents/tasks that outlive the
  * turn's reply — the cause of "the reviewer agent never finishes" (its 15-20 min
  * Release-build review was killed at exactly 10:00 by the default ceiling).
+ *
+ * With a provider, ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN point the CLI at an
+ * Anthropic-compatible endpoint (a subscription vendor, or a local Ollama/LM
+ * Studio) — the whole harness runs unchanged against another model. Without one,
+ * neither variable is set and the CLI uses its own subscription auth as always.
  */
-function spawnEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(BG_WAIT_CEILING_MS) };
+function spawnEnv(provider?: ProviderAuth | null): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(BG_WAIT_CEILING_MS) };
+  if (provider) {
+    env.ANTHROPIC_BASE_URL = provider.baseUrl;
+    env.ANTHROPIC_AUTH_TOKEN = provider.token;
+  }
+  return env;
 }
 import { markActive, markInactive } from './activity.js';
 import { getPeers, setPeers } from './peers.js';
+import {
+  getSessionProvider,
+  isValidProviderModel,
+  providerAuth,
+  setSessionProvider,
+  type ProviderAuth,
+} from './providers.js';
+
+/**
+ * Which provider a turn should run on. `undefined` = caller didn't say → stick to
+ * what the session last ran on (the binding). Empty string = explicitly Anthropic
+ * (and the binding is cleared). An id = that provider (binding updated on spawn).
+ */
+function resolveProvider(sessionId: string | null, requested: string | undefined): ProviderAuth | null {
+  const want = requested === undefined ? (sessionId ? getSessionProvider(sessionId) : null) : requested || null;
+  if (!want) return null;
+  const auth = providerAuth(want);
+  if (!auth) throw new Error(`unknown provider: ${want}`);
+  return auth;
+}
 
 function isDir(p: string): boolean {
   try {
@@ -213,6 +243,7 @@ export interface LaunchRequest {
   permissionMode?: string; // default | plan | acceptEdits | bypassPermissions
   peers?: string[]; // session ids this new session may read (read-only collaboration)
   images?: PromptImage[]; // pasted/attached screenshots, sent as image content blocks
+  provider?: string; // provider id ('' / undefined = Anthropic subscription)
   dryRun?: boolean;
 }
 
@@ -223,6 +254,8 @@ export interface LaunchResult {
   filePath: string;
   command: string;
   spawned: boolean;
+  /** Set when the turn targets a non-Anthropic endpoint (shown in previews). */
+  providerBaseUrl?: string;
 }
 
 /**
@@ -238,7 +271,8 @@ export interface LaunchResult {
 export function launchSession(req: LaunchRequest): LaunchResult {
   const images = validateImages(req.images);
   if (!req.prompt?.trim() && !images.length) throw new Error('prompt or an image is required');
-  validateModelMode(req.model, req.permissionMode, req.effort);
+  const provider = resolveProvider(null, req.provider);
+  validateModelMode(req.model, req.permissionMode, req.effort, !!provider);
   const id = crypto.randomUUID();
   const cwd = req.cwd || os.homedir();
   // Validate up front: an invalid cwd makes spawn fail ASYNChronously (ENOENT on the
@@ -264,7 +298,7 @@ export function launchSession(req: LaunchRequest): LaunchResult {
   const command = `${quoteArg(CLAUDE_BIN)} ${args.map(quoteArg).join(' ')}`;
 
   if (req.dryRun) {
-    return { id, cwd, projectDir, filePath, command, spawned: false };
+    return { id, cwd, projectDir, filePath, command, spawned: false, providerBaseUrl: provider?.baseUrl };
   }
 
   // Persist the allowlist + write the per-session MCP config only on a real launch.
@@ -277,12 +311,13 @@ export function launchSession(req: LaunchRequest): LaunchResult {
   // pre-quoted. The prompt is written to stdin, bypassing the shell entirely.
   // stdout/stderr go to the session's log FILE so the turn survives a viewer restart.
   const logFd = openTurnLog(id, 'launch', command);
-  const child = spawn(command, { cwd, shell: true, windowsHide: true, stdio: ['pipe', logFd, logFd], env: spawnEnv() });
+  const child = spawn(command, { cwd, shell: true, windowsHide: true, stdio: ['pipe', logFd, logFd], env: spawnEnv(provider) });
   feedInput(child, req.prompt, images);
   trackChild(child, id, 'launch', logFd);
   pendingPaths.set(id, filePath); // let the stream route tail it before the file exists
+  setSessionProvider(id, provider?.id ?? null); // resumes stay on this provider by default
 
-  return { id, cwd, projectDir, filePath, command, spawned: true };
+  return { id, cwd, projectDir, filePath, command, spawned: true, providerBaseUrl: provider?.baseUrl };
 }
 
 export interface ResumeRequest {
@@ -292,6 +327,8 @@ export interface ResumeRequest {
   effort?: string; // low | medium | high | xhigh | max (CLI --effort)
   permissionMode?: string;
   images?: PromptImage[]; // pasted/attached screenshots, sent as image content blocks
+  /** Provider id; '' = explicitly Anthropic; undefined = whatever the session last ran on. */
+  provider?: string;
   dryRun?: boolean;
 }
 
@@ -299,6 +336,7 @@ export interface ResumeResult {
   id: string;
   command: string;
   spawned: boolean;
+  providerBaseUrl?: string;
 }
 
 /**
@@ -310,7 +348,8 @@ export function resumeSession(id: string, req: ResumeRequest): ResumeResult {
   const images = validateImages(req.images);
   if (!req.prompt?.trim() && !images.length) throw new Error('prompt or an image is required');
   if (!id) throw new Error('session id is required');
-  validateModelMode(req.model, req.permissionMode, req.effort);
+  const provider = resolveProvider(id, req.provider);
+  validateModelMode(req.model, req.permissionMode, req.effort, !!provider);
   if (!isDir(req.cwd)) throw new Error(`working directory does not exist: ${req.cwd}`);
 
   // Prompt/images piped via stdin (see feedInput); only safe flag tokens on the command line.
@@ -326,21 +365,25 @@ export function resumeSession(id: string, req: ResumeRequest): ResumeResult {
   if (hasPeers) args.push(...collabFlags(id));
 
   const command = `${quoteArg(CLAUDE_BIN)} ${args.map(quoteArg).join(' ')}`;
-  if (req.dryRun) return { id, command, spawned: false };
+  if (req.dryRun) return { id, command, spawned: false, providerBaseUrl: provider?.baseUrl };
 
   if (hasPeers) writeMcpConfig(id);
 
   const logFd = openTurnLog(id, 'resume', command);
-  const child = spawn(command, { cwd: req.cwd, shell: true, windowsHide: true, stdio: ['pipe', logFd, logFd], env: spawnEnv() });
+  const child = spawn(command, { cwd: req.cwd, shell: true, windowsHide: true, stdio: ['pipe', logFd, logFd], env: spawnEnv(provider) });
   feedInput(child, req.prompt, images);
   trackChild(child, id, 'resume', logFd);
+  // An explicit choice (including '' = back to Anthropic) updates the binding.
+  if (req.provider !== undefined) setSessionProvider(id, provider?.id ?? null);
 
-  return { id, command, spawned: true };
+  return { id, command, spawned: true, providerBaseUrl: provider?.baseUrl };
 }
 
 // Only the prompt is attacker-controlled and it's on stdin. The remaining args
 // must still be validated so nothing dangerous reaches the shell command line:
-//  - model: must look like a claude model id (charset has NO shell metacharacters).
+//  - model: Anthropic turns require a claude-* id; provider turns allow vendor
+//    names (ollama's llama3.3:70b, router-style org/model) — both charsets are
+//    free of shell metacharacters, which is the actual security boundary.
 //  - permissionMode: strict enum.
 //  - effort: strict enum.
 // (session id is server-generated; resume id is route-validated as a UUID.)
@@ -349,8 +392,16 @@ const PERMISSION_MODES = new Set(['default', 'plan', 'acceptEdits', 'bypassPermi
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const EFFORTS = new Set<string>(EFFORT_LEVELS);
 
-export function validateModelMode(model?: string, permissionMode?: string, effort?: string): void {
-  if (model && !MODEL_RE.test(model)) throw new Error(`invalid model: ${model}`);
+export function validateModelMode(
+  model?: string,
+  permissionMode?: string,
+  effort?: string,
+  foreignProvider = false,
+): void {
+  if (model) {
+    const ok = foreignProvider ? isValidProviderModel(model) : MODEL_RE.test(model);
+    if (!ok) throw new Error(`invalid model: ${model}`);
+  }
   if (permissionMode && !PERMISSION_MODES.has(permissionMode))
     throw new Error(`invalid permissionMode: ${permissionMode}`);
   if (effort && !EFFORTS.has(effort)) throw new Error(`invalid effort: ${effort}`);

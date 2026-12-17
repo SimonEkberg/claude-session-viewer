@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import type { Focus, FullSession, NormEvent, ProjectInfo, SessionSummary } from './types';
+import type { Focus, FullSession, NormEvent, ProjectInfo, ProviderInfo, SessionSummary } from './types';
 import { Sidebar } from './components/Sidebar';
 import { MODELS, mergeModelOptions, type ModelChoice } from './constants';
 import { SessionHeader, FilesPanel } from './components/SessionHeader';
@@ -9,6 +9,7 @@ import { WorkingLocation } from './components/WorkingLocation';
 import { Changeset } from './components/Changeset';
 import { ReviewPanel } from './components/ReviewPanel';
 import { NewSessionDialog } from './components/NewSessionDialog';
+import { ProvidersDialog } from './components/ProvidersDialog';
 import { FollowUpBar } from './components/FollowUpBar';
 
 type Tab = 'timeline' | 'files' | 'changes' | 'review';
@@ -64,6 +65,18 @@ export function App() {
         /* static fallback already in place */
       });
   }, []);
+  // Non-Anthropic providers (subscription vendors + local runtimes like Ollama).
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [showProviders, setShowProviders] = useState(false);
+  const refreshProviders = useCallback(() => {
+    api
+      .providers()
+      .then((r) => setProviders(r.providers))
+      .catch(() => {
+        /* provider-less UI still works */
+      });
+  }, []);
+  useEffect(refreshProviders, [refreshProviders]);
   const [activeIds, setActiveIds] = useState<Set<string>>(new Set()); // all running sessions (machine-wide)
   // Sessions that went running → idle since you last looked at them: a "finished,
   // ready to continue" cue in the sidebar. Cleared when you open the session.
@@ -417,6 +430,7 @@ export function App() {
         onNew={() => setShowNew(true)}
         onDelete={onDelete}
         onArchive={onArchive}
+        onProviders={() => setShowProviders(true)}
         onToggleCollapse={toggleSidebar}
         loading={loading}
       />
@@ -478,6 +492,7 @@ export function App() {
               active={live && serverActive}
               queuedHint={queuedCount}
               models={modelChoices}
+              providers={providers}
               inject={inject}
             />
           </>
@@ -489,10 +504,14 @@ export function App() {
           defaultCwd={defaultCwd}
           home={home}
           models={modelChoices}
+          providers={providers}
           onCwdChosen={rememberCwd}
           onClose={() => setShowNew(false)}
           onLaunched={onLaunched}
         />
+      )}
+      {showProviders && (
+        <ProvidersDialog providers={providers} onChanged={refreshProviders} onClose={() => setShowProviders(false)} />
       )}
     </div>
   );
