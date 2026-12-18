@@ -669,3 +669,23 @@ describe('provider bare mode and instructions file', () => {
     );
   });
 });
+
+describe('provider turns require an explicit model', () => {
+  test('launch and resume without model throw a clear error', async (t) => {
+    const { addProvider, removeProvider } = await import('../src/providers.js');
+    const { launchSession, resumeSession } = await import('../src/launch.js');
+    const p = addProvider({ name: '__test_nomodel', baseUrl: 'http://127.0.0.1:1', kind: 'ollama' });
+    t.after(() => removeProvider(p.id));
+
+    assert.throws(
+      () => launchSession({ prompt: 'x', cwd: os.tmpdir(), provider: p.id, dryRun: true }),
+      /model is required/,
+    );
+    assert.throws(
+      () => resumeSession('00000000-0000-4000-8000-0000000mtest', {
+        prompt: 'x', cwd: os.tmpdir(), provider: p.id, dryRun: true,
+      }),
+      /model is required/,
+    );
+  });
+});
