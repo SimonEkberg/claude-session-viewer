@@ -69,12 +69,19 @@ function listenerPids(port) {
       : spawnSync('lsof', ['-ti', `tcp:${port}`], { encoding: 'utf8' });
   if (r.status !== 0 || !r.stdout) return [];
   if (process.platform !== 'win32') return r.stdout.split('\n').filter(Boolean);
+  // Match the LOCAL ADDRESS column exactly (127.0.0.1:3737, [::1]:3737) — a bare
+  // substring test on the whole line also matched :37371 and foreign addresses,
+  // which once killed an unrelated process and left the real server holding the
+  // port while the new one died on EADDRINUSE.
+  const local = new RegExp(`[:.]${port}$`);
   return [
     ...new Set(
       r.stdout
         .split('\n')
-        .filter((l) => l.includes(`:${port}`) && /LISTENING/i.test(l))
-        .map((l) => l.trim().split(/\s+/).pop())
+        .filter((l) => /LISTENING/i.test(l))
+        .map((l) => l.trim().split(/\s+/))
+        .filter((cols) => local.test(cols[1] || ''))
+        .map((cols) => cols[cols.length - 1])
         .filter(Boolean),
     ),
   ];
