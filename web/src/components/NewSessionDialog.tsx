@@ -95,6 +95,7 @@ export function NewSessionDialog({
         if (model) localStorage.setItem(`csv.model.${res.id}`, model);
         if (effort) localStorage.setItem(`csv.effort.${res.id}`, effort);
         if (provider) localStorage.setItem(`csv.provider.${res.id}`, provider);
+        localStorage.setItem(`csv.mode.${res.id}`, permissionMode); // per session, never global
         onCwdChosen?.(cwd); // remember this dir as the next New Session default
         onLaunched(res.id);
       }

@@ -4,14 +4,17 @@ import type { FullSession, ProviderInfo, QueuedTurn } from '../types';
 import { EFFORTS, MODELS, PERMISSION_MODES, modelLabel, type ModelChoice } from '../constants';
 import { useAttachedImages, ImageStrip } from '../attachments';
 
-// Model, effort, provider and the unsent draft are remembered PER SESSION (keyed by
-// id) so a choice — or a half-written prompt — in one session never bleeds into
-// another. Permission mode stays a global preference.
+// Model, effort, provider, PERMISSION MODE and the unsent draft are all remembered
+// PER SESSION (keyed by id) so a choice — or a half-written prompt — in one session
+// never bleeds into another. Permission mode used to be a global preference, which
+// meant "Bypass — no prompts" chosen for one trusted task silently followed you into
+// every other session. A session without its own stored mode starts at the safe
+// "Default — ask", never at whatever the previous session ran.
 const modelKey = (id: string) => `csv.model.${id}`;
 const effortKey = (id: string) => `csv.effort.${id}`;
 const providerKey = (id: string) => `csv.provider.${id}`;
+const modeKey = (id: string) => `csv.mode.${id}`;
 const draftKey = (id: string) => `csv.draft.${id}`;
-const LS_MODE = 'csv.permissionMode';
 
 // '' used to be written on mount even when the user never chose anything, so an
 // empty stored value means "unset", not "explicitly Session default". Unset falls
@@ -56,7 +59,7 @@ export function FollowUpBar({
   const [provider, setProvider] = useState(
     () => stored(providerKey(session.id)) ?? session.provider ?? '',
   );
-  const [mode, setMode] = useState(() => localStorage.getItem(LS_MODE) ?? 'default');
+  const [mode, setMode] = useState(() => stored(modeKey(session.id)) ?? 'default');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [queued, setQueued] = useState<QueuedTurn | null>(null);
@@ -67,7 +70,7 @@ export function FollowUpBar({
   useEffect(() => localStorage.setItem(modelKey(session.id), model), [model, session.id]);
   useEffect(() => localStorage.setItem(effortKey(session.id), effort), [effort, session.id]);
   useEffect(() => localStorage.setItem(providerKey(session.id), provider), [provider, session.id]);
-  useEffect(() => localStorage.setItem(LS_MODE, mode), [mode]);
+  useEffect(() => localStorage.setItem(modeKey(session.id), mode), [mode, session.id]);
 
   // The provider decides which model list applies. Anthropic ('') uses the live
   // curated+observed list; a provider lists its own models. The CURRENT value is
