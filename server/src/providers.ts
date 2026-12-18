@@ -30,6 +30,12 @@ export interface Provider {
   kind: ProviderKind;
   token?: string;
   models: string[];
+  /** Spawn with --bare: skip CLAUDE.md auto-discovery, hooks, auto-memory etc. —
+   *  the big instruction set drowns a small model (and eats its 32K window). */
+  bare?: boolean;
+  /** Passed as --append-system-prompt-file: short instructions written FOR a
+   *  small model, instead of the repo's Claude-sized CLAUDE.md. */
+  instructionsFile?: string;
 }
 
 /** What the browser is allowed to see — never the token itself. */
@@ -41,6 +47,8 @@ export interface PublicProvider {
   models: string[];
   hasToken: boolean;
   tokenHint: string | null;
+  bare: boolean;
+  instructionsFile: string | null;
 }
 
 /** What a spawn needs. */
@@ -48,6 +56,8 @@ export interface ProviderAuth {
   id: string;
   baseUrl: string;
   token: string;
+  bare: boolean;
+  instructionsFile: string | null;
 }
 
 interface StoreShape {
@@ -129,7 +139,23 @@ function toPublic(p: Provider): PublicProvider {
     models: p.models,
     hasToken: !!p.token,
     tokenHint: p.token ? `…${p.token.slice(-4)}` : null,
+    bare: !!p.bare,
+    instructionsFile: p.instructionsFile ?? null,
   };
+}
+
+/** A real, readable file on this machine — the flag is useless otherwise. */
+function validateInstructionsFile(input: unknown): string | undefined {
+  if (input === undefined || input === null) return undefined;
+  const p = String(input).trim();
+  if (!p) return undefined; // '' clears the field
+  if (p.length > 500 || /[\r\n]/.test(p)) throw Object.assign(new Error('invalid instructions file path'), { code: 400 });
+  try {
+    if (!fs.statSync(p).isFile()) throw new Error('not a file');
+  } catch {
+    throw Object.assign(new Error(`instructions file not found: ${p}`), { code: 400 });
+  }
+  return p;
 }
 
 export function listProviders(): PublicProvider[] {
@@ -141,7 +167,13 @@ export function providerAuth(id: string): ProviderAuth | null {
   const p = load().providers.find((x) => x.id === id);
   if (!p) return null;
   // Local runtimes ignore the token but the CLI requires one to be set.
-  return { id: p.id, baseUrl: p.baseUrl, token: p.token || 'local' };
+  return {
+    id: p.id,
+    baseUrl: p.baseUrl,
+    token: p.token || 'local',
+    bare: !!p.bare,
+    instructionsFile: p.instructionsFile ?? null,
+  };
 }
 
 export function addProvider(input: {
@@ -150,6 +182,8 @@ export function addProvider(input: {
   kind?: unknown;
   token?: unknown;
   models?: unknown;
+  bare?: unknown;
+  instructionsFile?: unknown;
 }): PublicProvider {
   const s = load();
   const name = String(input.name ?? '').trim();
@@ -167,6 +201,8 @@ export function addProvider(input: {
     kind,
     token: sanitizeToken(input.token),
     models: validateModels(input.models),
+    bare: input.bare === true || input.bare === 'true',
+    instructionsFile: validateInstructionsFile(input.instructionsFile),
   };
   s.providers.push(provider);
   save();
@@ -175,7 +211,15 @@ export function addProvider(input: {
 
 export function updateProvider(
   id: string,
-  input: { name?: unknown; baseUrl?: unknown; kind?: unknown; token?: unknown; models?: unknown },
+  input: {
+    name?: unknown;
+    baseUrl?: unknown;
+    kind?: unknown;
+    token?: unknown;
+    models?: unknown;
+    bare?: unknown;
+    instructionsFile?: unknown;
+  },
 ): PublicProvider {
   const s = load();
   const p = s.providers.find((x) => x.id === id);
@@ -194,6 +238,8 @@ export function updateProvider(
   // token: undefined = unchanged; empty string = clear; value = replace.
   if (input.token !== undefined) p.token = sanitizeToken(input.token);
   if (input.models !== undefined) p.models = validateModels(input.models);
+  if (input.bare !== undefined) p.bare = input.bare === true || input.bare === 'true';
+  if (input.instructionsFile !== undefined) p.instructionsFile = validateInstructionsFile(input.instructionsFile);
   save();
   return toPublic(p);
 }

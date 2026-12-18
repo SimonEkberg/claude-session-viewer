@@ -24,6 +24,8 @@ export function ProvidersDialog({
   const [kind, setKind] = useState('anthropic-compat');
   const [token, setToken] = useState('');
   const [modelsText, setModelsText] = useState('');
+  const [bare, setBare] = useState(true);
+  const [instructionsFile, setInstructionsFile] = useState('');
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
 
@@ -34,6 +36,8 @@ export function ProvidersDialog({
     setKind('anthropic-compat');
     setToken('');
     setModelsText('');
+    setBare(true); // right default for small models
+    setInstructionsFile('');
     setNote('');
   };
 
@@ -44,6 +48,8 @@ export function ProvidersDialog({
     setKind(p.kind);
     setToken(''); // write-only: blank = keep the stored key
     setModelsText(p.models.join('\n'));
+    setBare(p.bare);
+    setInstructionsFile(p.instructionsFile ?? '');
     setNote('');
   };
 
@@ -56,7 +62,7 @@ export function ProvidersDialog({
       .filter(Boolean);
     try {
       if (editing === '') {
-        await api.addProvider({ name, baseUrl, kind, token: token || undefined, models });
+        await api.addProvider({ name, baseUrl, kind, token: token || undefined, models, bare, instructionsFile });
       } else if (editing) {
         await api.updateProvider(editing, {
           name,
@@ -65,6 +71,8 @@ export function ProvidersDialog({
           // undefined = keep the stored key; a typed value replaces it
           ...(token ? { token } : {}),
           models,
+          bare,
+          instructionsFile, // '' clears
         });
       }
       setEditing(null);
@@ -180,6 +188,20 @@ export function ProvidersDialog({
               onChange={(e) => setToken(e.target.value)}
               placeholder="sk-…"
               autoComplete="off"
+            />
+            <label className="checkline">
+              <input type="checkbox" checked={bare} onChange={(e) => setBare(e.target.checked)} />
+              Bare mode — skip CLAUDE.md, hooks and auto-memory (recommended for small models: the
+              Claude-sized instructions drown them and eat the context window)
+            </label>
+            <label>
+              Instructions file <span className="muted">(server path; short rules written for this model — passed as --append-system-prompt-file)</span>
+            </label>
+            <input
+              className="mono"
+              value={instructionsFile}
+              onChange={(e) => setInstructionsFile(e.target.value)}
+              placeholder="C:\Users\simon\Desktop\Simon\agent-instructions\small-models.md"
             />
             <label>Models (one per line — or use ⟳ fetch models after saving)</label>
             <textarea

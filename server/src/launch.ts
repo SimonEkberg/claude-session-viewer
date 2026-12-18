@@ -22,8 +22,25 @@ function spawnEnv(provider?: ProviderAuth | null): NodeJS.ProcessEnv {
   if (provider) {
     env.ANTHROPIC_BASE_URL = provider.baseUrl;
     env.ANTHROPIC_AUTH_TOKEN = provider.token;
+    // --bare reads credentials strictly from ANTHROPIC_API_KEY (never OAuth), so
+    // set both names — the endpoint ignores whichever it doesn't use.
+    env.ANTHROPIC_API_KEY = provider.token;
   }
   return env;
+}
+
+/**
+ * Extra CLI flags a provider asks for. --bare skips CLAUDE.md auto-discovery,
+ * hooks and auto-memory — the Claude-sized instruction set drowns a small local
+ * model — and --append-system-prompt-file supplies short instructions written
+ * for that model instead.
+ */
+function providerFlags(provider: ProviderAuth | null): string[] {
+  if (!provider) return [];
+  const flags: string[] = [];
+  if (provider.bare) flags.push('--bare');
+  if (provider.instructionsFile) flags.push('--append-system-prompt-file', provider.instructionsFile);
+  return flags;
 }
 import { markActive, markInactive } from './activity.js';
 import { getPeers, setPeers } from './peers.js';
@@ -292,6 +309,7 @@ export function launchSession(req: LaunchRequest): LaunchResult {
 
   const peers = req.peers ? [...new Set(req.peers.filter((p) => p && p !== id))] : [];
   if (peers.length) args.push(...collabFlags(id)); // preview shows the flags too
+  args.push(...providerFlags(provider));
 
   // CLAUDE_BIN is quoted too: a real install path with spaces (C:\Program Files\…\
   // claude.cmd) would otherwise split into a wrong argv and the launch would fail.
@@ -363,6 +381,7 @@ export function resumeSession(id: string, req: ResumeRequest): ResumeResult {
   // works on follow-ups too, and picks up allowlist edits made since launch).
   const hasPeers = getPeers(id).length > 0;
   if (hasPeers) args.push(...collabFlags(id));
+  args.push(...providerFlags(provider));
 
   const command = `${quoteArg(CLAUDE_BIN)} ${args.map(quoteArg).join(' ')}`;
   if (req.dryRun) return { id, command, spawned: false, providerBaseUrl: provider?.baseUrl };
