@@ -289,6 +289,9 @@ export function launchSession(req: LaunchRequest): LaunchResult {
   const images = validateImages(req.images);
   if (!req.prompt?.trim() && !images.length) throw new Error('prompt or an image is required');
   const provider = resolveProvider(null, req.provider);
+  // Without an explicit model the CLI falls back to its configured Claude model,
+  // which the provider's endpoint doesn't serve — fail clearly instead.
+  if (provider && !req.model) throw new Error('model is required when using a provider');
   validateModelMode(req.model, req.permissionMode, req.effort, !!provider);
   const id = crypto.randomUUID();
   const cwd = req.cwd || os.homedir();
@@ -367,6 +370,7 @@ export function resumeSession(id: string, req: ResumeRequest): ResumeResult {
   if (!req.prompt?.trim() && !images.length) throw new Error('prompt or an image is required');
   if (!id) throw new Error('session id is required');
   const provider = resolveProvider(id, req.provider);
+  if (provider && !req.model) throw new Error('model is required when using a provider');
   validateModelMode(req.model, req.permissionMode, req.effort, !!provider);
   if (!isDir(req.cwd)) throw new Error(`working directory does not exist: ${req.cwd}`);
 

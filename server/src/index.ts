@@ -19,6 +19,7 @@ import {
   addProvider,
   discoverModels,
   getSessionProvider,
+  isValidProviderModel,
   listProviders,
   removeProvider,
   updateProvider,
@@ -350,6 +351,16 @@ app.post('/api/sessions/:id/prompt', (req, res) => {
   const session = getSession(id);
   if (!session) return res.status(404).json({ error: 'session not found' });
 
+  // Provider turns NEED an explicit model (the CLI's own default is a Claude id the
+  // vendor doesn't serve). When the caller sent none, continue on what the session
+  // already runs — that's what "locked to the session" means.
+  const provRaw = typeof req.body?.provider === 'string' ? req.body.provider : undefined;
+  const effectiveProvider = provRaw !== undefined ? provRaw || null : getSessionProvider(id);
+  let model: string | undefined = req.body?.model;
+  if (effectiveProvider && !model && session.model && isValidProviderModel(session.model)) {
+    model = session.model;
+  }
+
   // A turn is already running. Two `claude --resume <id>` children appending the same
   // transcript corrupt it, so we can't just send — but the follow-up doesn't have to be
   // thrown away either: park it and send it the moment this turn's process exits.
@@ -365,19 +376,17 @@ app.post('/api/sessions/:id/prompt', (req, res) => {
     try {
       // Validate now, so a bad model/effort fails while you're looking at it rather
       // than silently at fire time, minutes later.
-      const prov = typeof req.body?.provider === 'string' ? req.body.provider : undefined;
-      const foreign = !!(prov !== undefined ? prov : getSessionProvider(id));
-      validateModelMode(req.body?.model, req.body?.permissionMode, req.body?.effort, foreign);
+      validateModelMode(model, req.body?.permissionMode, req.body?.effort, !!effectiveProvider);
     } catch (err) {
       return res.status(400).json({ error: String(err instanceof Error ? err.message : err) });
     }
     const q = setQueued(id, {
       prompt,
       cwd: req.body?.cwd || session.cwd || process.cwd(),
-      model: req.body?.model,
+      model,
       effort: req.body?.effort,
       permissionMode: req.body?.permissionMode,
-      provider: typeof req.body?.provider === 'string' ? req.body.provider : undefined,
+      provider: provRaw,
       images,
     });
     return res.json({ id, queued: true, queuedAt: q.queuedAt, spawned: false });
@@ -387,10 +396,10 @@ app.post('/api/sessions/:id/prompt', (req, res) => {
     const result = resumeSession(id, {
       prompt: req.body?.prompt,
       cwd: req.body?.cwd || session.cwd || process.cwd(),
-      model: req.body?.model,
+      model,
       effort: req.body?.effort,
       permissionMode: req.body?.permissionMode,
-      provider: typeof req.body?.provider === 'string' ? req.body.provider : undefined,
+      provider: provRaw,
       images: req.body?.images,
       dryRun: req.body?.dryRun,
     });
