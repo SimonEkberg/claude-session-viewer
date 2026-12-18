@@ -616,3 +616,56 @@ describe('providers', () => {
     );
   });
 });
+
+// ─────────────────────────── bare mode + instructions file ───────────────────────
+
+describe('provider bare mode and instructions file', () => {
+  test('spawn command carries --bare and --append-system-prompt-file', async (t) => {
+    const { addProvider, removeProvider } = await import('../src/providers.js');
+    const { launchSession } = await import('../src/launch.js');
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csv-instr-'));
+    const instr = path.join(dir, 'small.md');
+    fs.writeFileSync(instr, '# rules\n');
+    const p = addProvider({
+      name: '__test_bare',
+      baseUrl: 'http://127.0.0.1:1',
+      kind: 'ollama',
+      bare: true,
+      instructionsFile: instr,
+    });
+    t.after(() => {
+      removeProvider(p.id);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    assert.equal(p.bare, true);
+    assert.equal(p.instructionsFile, instr);
+
+    const res = launchSession({
+      prompt: 'hej',
+      cwd: os.tmpdir(),
+      provider: p.id,
+      model: 'qwen3.5:9b',
+      dryRun: true,
+    });
+    assert.match(res.command, / --bare /);
+    assert.ok(res.command.includes('--append-system-prompt-file'));
+    assert.ok(res.command.includes('small.md'));
+    assert.equal(res.providerBaseUrl, 'http://127.0.0.1:1');
+  });
+
+  test('a nonexistent instructions file is rejected', async () => {
+    const { addProvider } = await import('../src/providers.js');
+    assert.throws(
+      () =>
+        addProvider({
+          name: '__test_bad',
+          baseUrl: 'http://127.0.0.1:1',
+          kind: 'ollama',
+          instructionsFile: 'C:/finns/inte/alls.md',
+        }),
+      /not found/,
+    );
+  });
+});

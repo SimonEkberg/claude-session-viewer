@@ -152,6 +152,8 @@ export const api = {
     kind: string;
     token?: string;
     models?: string[];
+    bare?: boolean;
+    instructionsFile?: string;
   }): Promise<ProviderInfo> => {
     const r = await fetch('/api/providers', {
       method: 'POST',
@@ -163,7 +165,15 @@ export const api = {
   },
   updateProvider: async (
     id: string,
-    body: { name?: string; baseUrl?: string; kind?: string; token?: string; models?: string[] },
+    body: {
+      name?: string;
+      baseUrl?: string;
+      kind?: string;
+      token?: string;
+      models?: string[];
+      bare?: boolean;
+      instructionsFile?: string;
+    },
   ): Promise<ProviderInfo> => {
     const r = await fetch(`/api/providers/${encodeURIComponent(id)}`, {
       method: 'PUT',

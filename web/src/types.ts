@@ -205,6 +205,10 @@ export interface ProviderInfo {
   models: string[];
   hasToken: boolean;
   tokenHint: string | null;
+  /** Spawn with --bare (skip CLAUDE.md/hooks/auto-memory — right for small models). */
+  bare: boolean;
+  /** Server-side path passed as --append-system-prompt-file. */
+  instructionsFile: string | null;
 }
 
 /** A session that can be added to another session's read-only peer allowlist. */
